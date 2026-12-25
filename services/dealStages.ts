@@ -9,6 +9,7 @@ import {
   PipelineStatusType,
 } from '../types/constants.js';
 import { dealCustomFieldsSchema } from '../utils/validation.js';
+import { normalizeDocumentKind } from './documents.js';
 
 const GLOBAL_STATUS = 'deal_stage_config';
 
@@ -25,7 +26,11 @@ export const DEFAULT_DEAL_STAGES: DealStageConfig[] = [
 ];
 
 export function stageStatusType(stage: DealStageConfig | undefined): PipelineStatusType {
-  return stage?.status_type ?? DEFAULT_PIPELINE_STATUS_TYPE;
+  if (!stage) return DEFAULT_PIPELINE_STATUS_TYPE;
+  if (stage.status_type) return stage.status_type;
+  if (stage.slug === 'won') return PIPELINE_STATUS_WON;
+  if (stage.slug === 'lost') return PIPELINE_STATUS_LOST;
+  return DEFAULT_PIPELINE_STATUS_TYPE;
 }
 
 export function isWonStage(stages: DealStageConfig[] | undefined, slug: string): boolean {
@@ -53,10 +58,11 @@ function extractConfiguration(
   const stages = (payload as { stages?: unknown }).stages;
   if (!Array.isArray(stages)) return null;
   const rawFields = (payload as { fields?: unknown }).fields;
-  const fields = dealCustomFieldsSchema.parse(rawFields ?? []);
+  const parsedFields = dealCustomFieldsSchema.safeParse(rawFields ?? []);
+  const fields = parsedFields.success ? parsedFields.data : [];
   const rawRequired = (payload as { required_documents?: unknown }).required_documents;
   const required_documents = Array.isArray(rawRequired)
-    ? rawRequired.map((kind) => String(kind || '').trim().toLowerCase()).filter(Boolean)
+    ? [...new Set(rawRequired.map((kind) => String(kind || '').trim()).filter(Boolean).map(normalizeDocumentKind))]
     : [];
   return {
     id: Number(log.id),
@@ -67,16 +73,90 @@ function extractConfiguration(
   };
 }
 
+export interface WorkspaceConversionStages {
+  defaultStages: Set<string>;
+  byPipeline: Map<string, Set<string>>;
+}
+
 export async function loadWorkspaceDealLogs(workspaceId: number): Promise<StoredDealLog[]> {
+  const [pipelineRes, globalRes] = await Promise.all([
+    webhookLogsApi.getWebhookLogs({
+      workspace_id: workspaceId,
+      status: PIPELINE_STATUS,
+      limit: 1000,
+      bypassCache: true,
+    }) as Promise<ApiResponse<StoredDealLog[]>>,
+    webhookLogsApi.getWebhookLogs({
+      workspace_id: workspaceId,
+      status: GLOBAL_STATUS,
+      limit: 1000,
+      bypassCache: true,
+    }) as Promise<ApiResponse<StoredDealLog[]>>,
+  ]);
+
+  if (pipelineRes.status !== 'success' || globalRes.status !== 'success') {
+    throw new Error('Failed to load deal stages');
+  }
+
+  return [
+    ...rows(pipelineRes.data),
+    ...rows(globalRes.data),
+  ].filter((log) => Number(log.workspace_id) === workspaceId && (log.status === PIPELINE_STATUS || log.status === GLOBAL_STATUS));
+}
+
+export async function getWorkspaceConversionStagesByPipeline(
+  workspaceId: number,
+  preloadedLogs?: StoredDealLog[],
+): Promise<WorkspaceConversionStages> {
+  const all = preloadedLogs ?? await loadWorkspaceDealLogs(workspaceId);
+
+  const globalLog = all
+    .filter((log) => log.status === GLOBAL_STATUS)
+    .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))[0];
+  const globalConfig = globalLog ? extractConfiguration(globalLog) : null;
+  const baseStages = globalConfig?.stages ?? DEFAULT_DEAL_STAGES;
+  const defaultStages = new Set(baseStages.filter((stage) => stage.counts_as_conversion).map((stage) => stage.slug));
+
+  const byPipeline = new Map<string, Set<string>>();
+  const pipelineLogs = all
+    .filter((log) => log.status === PIPELINE_STATUS)
+    .sort((a, b) => Number(b.id || 0) - Number(a.id || 0));
+
+  for (const log of pipelineLogs) {
+    const config = extractConfiguration(log);
+    if (!config?.pipelineSlug || byPipeline.has(config.pipelineSlug)) continue;
+    byPipeline.set(
+      config.pipelineSlug,
+      new Set(config.stages.filter((stage) => stage.counts_as_conversion).map((stage) => stage.slug)),
+    );
+  }
+
+  return { defaultStages, byPipeline };
+}
+
+export async function deletePipelineStageConfiguration(
+  workspaceId: number,
+  pipelineSlug: string,
+): Promise<void> {
   const response = await webhookLogsApi.getWebhookLogs({
     workspace_id: workspaceId,
-    limit: 10000,
+    status: PIPELINE_STATUS,
+    limit: 1000,
     bypassCache: true,
   }) as ApiResponse<StoredDealLog[]>;
+  if (response.status !== 'success') return;
 
-  if (response.status !== 'success') throw new Error('Failed to load deal stages');
+  const matching = rows(response.data).filter((log) => {
+    if (Number(log.workspace_id) !== workspaceId || log.status !== PIPELINE_STATUS) return false;
+    const config = extractConfiguration(log);
+    return config?.pipelineSlug === pipelineSlug;
+  });
 
-  return rows(response.data).filter((log) => Number(log.workspace_id) === workspaceId);
+  for (const log of matching) {
+    if (log?.id) {
+      await webhookLogsApi.deleteWebhookLog(Number(log.id)).catch(() => undefined);
+    }
+  }
 }
 
 export async function getDealStageConfigurationForPipeline(

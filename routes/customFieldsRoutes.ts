@@ -7,8 +7,9 @@ import {
 import { authMiddleware } from '../middleware/auth.js';
 import { workspaceAuthMiddleware } from '../middleware/workspaceAuth.js';
 import { adminOnlyMiddleware } from '../middleware/adminOnly.js';
-import { verifyWorkspaceAccess } from '../utils/workspaceHelpers.js';
-import { getLeadAccess } from '../utils/leadAccess.js';
+import { getWorkspaceAccess } from '../services/workspacePermissions.js';
+import { getLeadAccess, getLeadAssigneeId } from '../utils/leadAccess.js';
+import { canViewLead, canEditLead } from '../types/permissions.js';
 import {
   ApiResponse,
   CustomField,
@@ -41,59 +42,24 @@ function fieldBelongsToWorkspace(
   );
 }
 
-// Helper function to properly handle workspaceAuthMiddleware when called dynamically
-const callWorkspaceAuthMiddleware = async (
-  req: AuthenticatedRequest,
-  res: Response,
+async function requireWorkspaceAdmin(
+  userId: number,
   workspaceId: number
-): Promise<boolean> => {
-  return new Promise<boolean>((resolve) => {
-    // Store original workspaceId
-    const originalWorkspaceId = req.params.workspaceId;
-    
-    // Set workspaceId for middleware
-    req.params.workspaceId = workspaceId.toString();
-    
-    let resolved = false;
-    const doResolve = (value: boolean) => {
-      if (!resolved) {
-        resolved = true;
-        req.params.workspaceId = originalWorkspaceId;
-        resolve(value);
-      }
-    };
-    
-    // Call middleware
-    workspaceAuthMiddleware(req, res, (err: any) => {
-      // Middleware called next() - check if response was sent
-      if (err) {
-        doResolve(false);
-      } else if (res.headersSent) {
-        doResolve(false);
-      } else {
-        doResolve(true); // Middleware passed, continue
-      }
-    });
-    
-    // Check if response was sent synchronously (middleware sends response directly)
-    // Use setImmediate to check after current call stack
-    setImmediate(() => {
-      if (!resolved) {
-        if (res.headersSent) {
-          doResolve(false);
-        } else {
-          // If no response was sent and we haven't resolved, middleware likely called next()
-          // Wait a bit more to be sure
-          setTimeout(() => {
-            if (!resolved) {
-              doResolve(!res.headersSent);
-            }
-          }, 10);
-        }
-      }
-    });
-  });
-};
+): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+  try {
+    const access = await getWorkspaceAccess(userId, workspaceId);
+    if (!access.hasAccess) {
+      return { ok: false, status: 403, error: 'Access denied: You do not have access to this workspace' };
+    }
+    if (access.role !== 'admin') {
+      return { ok: false, status: 403, error: 'Admin privileges required' };
+    }
+    return { ok: true };
+  } catch (error) {
+    console.error('Error verifying workspace admin access:', error);
+    return { ok: false, status: 503, error: 'Unable to verify workspace access' };
+  }
+}
 
 router.get('/workspaces/:workspaceId/custom-fields', authMiddleware, workspaceAuthMiddleware, async (req: AuthenticatedRequest<{ workspaceId: string }>, res: Response<ApiResponse<CustomField[]>>): Promise<void> => {
   try {
@@ -229,42 +195,12 @@ router.put('/custom-fields/:id', authMiddleware, validate(updateCustomFieldSchem
       return;
     }
 
-    // Use workspaceAuthMiddleware directly by setting the workspaceId in params
-    const originalWorkspaceId = req.params.workspaceId;
-    req.params.workspaceId = String(workspace_id);
-    
-    let middlewareCompleted = false;
-    await new Promise<void>((resolve) => {
-      workspaceAuthMiddleware(req, res, (err) => {
-        req.params.workspaceId = originalWorkspaceId;
-        if (res.headersSent) {
-          // Middleware already sent a response (403 or 401)
-          resolve();
-          return;
-        }
-        if (err) {
-          // Middleware encountered an error but didn't send response
-          resolve();
-          return;
-        }
-        middlewareCompleted = true;
-        resolve();
-      });
-    });
-
-    // If middleware sent a response, stop here
-    if (res.headersSent) {
-      return;
-    }
-
-    // Check userRole after middleware has set it
-    if (!middlewareCompleted || !req.userRole || req.userRole !== 'admin') {
-      const errorResponse: AuthErrorResponse = {
-        success: false,
+    const adminCheck = await requireWorkspaceAdmin(Number(req.user?.id), Number(workspace_id));
+    if (!adminCheck.ok) {
+      res.status(adminCheck.status).json({
         status: 'error',
-        error: 'Admin privileges required',
-      };
-      res.status(403).json(errorResponse);
+        message: adminCheck.error,
+      });
       return;
     }
 
@@ -408,18 +344,12 @@ router.delete('/custom-fields/:id', authMiddleware, async (req: AuthenticatedReq
       return;
     }
 
-    const canContinue = await callWorkspaceAuthMiddleware(req, res, Number(workspace_id));
-    if (!canContinue) {
-      return; // Response was already sent by middleware
-    }
-
-    if (req.userRole !== 'admin') {
-      const errorResponse: AuthErrorResponse = {
-        success: false,
+    const adminCheck = await requireWorkspaceAdmin(Number(req.user?.id), Number(workspace_id));
+    if (!adminCheck.ok) {
+      res.status(adminCheck.status).json({
         status: 'error',
-        error: 'Admin privileges required',
-      };
-      res.status(403).json(errorResponse);
+        message: adminCheck.error,
+      });
       return;
     }
 
@@ -455,37 +385,91 @@ router.delete('/custom-fields/:id', authMiddleware, async (req: AuthenticatedReq
   }
 });
 
-router.get('/leads/:id/custom-field-values', authMiddleware, async (req: AuthenticatedRequest<{ id: string }>, res: Response<ApiResponse<CustomFieldValue[]>>): Promise<void> => {
+router.get('/workspaces/:workspaceId/custom-field-values', authMiddleware, workspaceAuthMiddleware, async (req: AuthenticatedRequest<{ workspaceId: string }>, res: Response<ApiResponse<Record<string, CustomFieldValue[]>>>): Promise<void> => {
   try {
-    const { id } = req.params;
-    const userId: number = Number(req.user?.id || 0);
-
-    const leadResponse = await leadsApi.getLeadById(Number(id)) as ApiResponse<any>;
-    if (leadResponse.status !== 'success' || !leadResponse.data) {
-      const errorResponse: AuthErrorResponse = {
-        success: false,
-        status: 'error',
-        error: 'Lead not found',
-      };
-      res.status(404).json(errorResponse);
+    const workspaceId = Number(req.params.workspaceId);
+    const rawIds = String(req.query?.lead_ids || '').trim();
+    if (!rawIds) {
+      res.json({ status: 'success', data: {} });
       return;
     }
 
-    const lead: any = Array.isArray(leadResponse.data) 
-      ? leadResponse.data[0] 
-      : leadResponse.data;
-    
-    const workspaceId: number = lead.workspace_id;
+    const leadIds = Array.from(
+      new Set(
+        rawIds
+          .split(',')
+          .map((part) => Number(part.trim()))
+          .filter((n) => Number.isSafeInteger(n) && n > 0)
+      )
+    ).slice(0, 150);
 
-    const { hasAccess } = await verifyWorkspaceAccess(userId, workspaceId);
+    if (leadIds.length === 0) {
+      res.json({ status: 'success', data: {} });
+      return;
+    }
 
-    if (!hasAccess) {
-      const errorResponse: AuthErrorResponse = {
+    const workspaceAccess = await getWorkspaceAccess(Number(req.user?.id), workspaceId);
+    if (!workspaceAccess.hasAccess) {
+      res.status(403).json({ status: 'error', message: 'Access denied' });
+      return;
+    }
+
+    const result: Record<string, CustomFieldValue[]> = {};
+    const concurrency = 6;
+    let cursor = 0;
+
+    const worker = async (): Promise<void> => {
+      while (cursor < leadIds.length) {
+        const leadId = leadIds[cursor++];
+        if (!leadId) continue;
+        try {
+          const leadRes = (await leadsApi.getLeadById(leadId)) as ApiResponse<any>;
+          const lead = Array.isArray(leadRes.data) ? leadRes.data[0] : leadRes.data;
+          if (leadRes.status !== 'success' || !lead || Number(lead.workspace_id) !== workspaceId) {
+            continue;
+          }
+          if (!canViewLead(workspaceAccess, getLeadAssigneeId(lead))) {
+            continue;
+          }
+          const valuesRes = (await customFieldValuesApi.getCustomFieldValues(leadId)) as ApiResponse<CustomFieldValue[]>;
+          if (valuesRes.status === 'success' && Array.isArray(valuesRes.data)) {
+            result[String(leadId)] = valuesRes.data;
+          } else {
+            result[String(leadId)] = [];
+          }
+        } catch {
+          result[String(leadId)] = [];
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, leadIds.length) }, () => worker()));
+    res.json({ status: 'success', data: result });
+  } catch (error) {
+    console.error('Error in GET /api/workspaces/:workspaceId/custom-field-values:', error);
+    res.status(500).json({ status: 'error', message: 'Failed to load custom field values' });
+  }
+});
+
+router.get('/leads/:id/custom-field-values', authMiddleware, async (req: AuthenticatedRequest<{ id: string }>, res: Response<ApiResponse<CustomFieldValue[]>>): Promise<void> => {
+  try {
+    const { id } = req.params;
+    const access = await getLeadAccess(Number(req.user?.id), Number(id));
+    if (access.status !== 'ok') {
+      res.status(access.status === 'not_found' ? 404 : 403).json({
         success: false,
         status: 'error',
-        error: 'Access denied: You do not have access to this workspace',
-      };
-      res.status(403).json(errorResponse);
+        error: access.status === 'not_found' ? 'Lead not found' : 'Access denied: You do not have access to this workspace',
+      } as AuthErrorResponse);
+      return;
+    }
+
+    if (!canViewLead(access.workspaceAccess, getLeadAssigneeId(access.lead))) {
+      res.status(403).json({
+        success: false,
+        status: 'error',
+        error: 'Access denied: You do not have permission to view this lead',
+      } as AuthErrorResponse);
       return;
     }
 
@@ -506,6 +490,10 @@ router.post('/custom-field-values', authMiddleware, validate(createCustomFieldVa
     const access = await getLeadAccess(Number(req.user?.id), Number(req.body.lead_id));
     if (access.status !== 'ok') {
       res.status(access.status === 'not_found' ? 404 : 403).json({ status: 'error', message: 'Lead not found or access denied' });
+      return;
+    }
+    if (!canEditLead(access.workspaceAccess, getLeadAssigneeId(access.lead))) {
+      res.status(403).json({ status: 'error', message: 'You do not have permission to edit this lead' });
       return;
     }
     const fields = await customFieldsApi.getCustomFields(Number(access.lead.workspace_id)) as ApiResponse<CustomField[]>;
@@ -537,6 +525,10 @@ router.put('/custom-field-values/:id', authMiddleware, validate(updateCustomFiel
     const access = await getLeadAccess(Number(req.user?.id), Number(value.lead_id));
     if (access.status !== 'ok') {
       res.status(403).json({ status: 'error', message: 'Access denied' });
+      return;
+    }
+    if (!canEditLead(access.workspaceAccess, getLeadAssigneeId(access.lead))) {
+      res.status(403).json({ status: 'error', message: 'You do not have permission to edit this lead' });
       return;
     }
     if (req.body.lead_id !== undefined && Number(req.body.lead_id) !== Number(value.lead_id)) {
@@ -574,6 +566,10 @@ router.delete('/custom-field-values/:id', authMiddleware, async (req: Authentica
     const access = await getLeadAccess(Number(req.user?.id), Number(value.lead_id));
     if (access.status !== 'ok') {
       res.status(403).json({ status: 'error', message: 'Access denied' });
+      return;
+    }
+    if (!canEditLead(access.workspaceAccess, getLeadAssigneeId(access.lead))) {
+      res.status(403).json({ status: 'error', message: 'You do not have permission to edit this lead' });
       return;
     }
     const response = await customFieldValuesApi.deleteCustomFieldValue(Number(id)) as ApiResponse<any>;

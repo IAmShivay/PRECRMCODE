@@ -1,9 +1,10 @@
 import { Router, Response } from 'express';
 import { authMiddleware } from '../middleware/auth.js';
 import { getWorkspaceAccess } from '../services/workspacePermissions.js';
-import { canViewDeal } from '../types/permissions.js';
+import { canViewDeal, isElevatedRole } from '../types/permissions.js';
 import { validate, createDealAssociationSchema } from '../utils/validation.js';
 import { dealAssociationsApi, dealsApi } from '../services/api.js';
+import { parseDealFromLog } from '../services/deals.js';
 import { ApiResponse, AuthenticatedRequest } from '../types/index.js';
 import { DEAL_ASSOCIATION_TYPES } from '../types/constants.js';
 
@@ -43,12 +44,10 @@ router.get(
         res.status(404).json({ status: 'error', message: 'Deal not found' });
         return;
       }
-      if (!canViewDeal(access, (deal as any).payload ? JSON.parse((deal as any).payload).owner_id : null, (deal as any).payload ? JSON.parse((deal as any).payload).pipeline_slug : undefined)) {
-        const rawPayload = typeof deal.payload === 'string' ? JSON.parse(deal.payload) : deal.payload;
-        if (!canViewDeal(access, rawPayload?.owner_id, rawPayload?.pipeline_slug)) {
-          res.status(403).json({ status: 'error', message: 'Access denied to deal' });
-          return;
-        }
+      const parsedDeal = parseDealFromLog(deal);
+      if (!canViewDeal(access, parsedDeal.owner_id, parsedDeal.pipeline_slug || 'default')) {
+        res.status(403).json({ status: 'error', message: 'Access denied to deal' });
+        return;
       }
       const result = await dealAssociationsApi.getAssociations({ workspace_id: workspaceId, limit: 10000 }) as any;
       const rows = result.status === 'success' && Array.isArray(result.data) ? result.data : [];
@@ -92,6 +91,15 @@ router.post(
       const targetDeal = await verifyDeal(workspaceId, targetId);
       if (!sourceDeal || !targetDeal) {
         res.status(404).json({ status: 'error', message: 'One or both deals not found' });
+        return;
+      }
+      const parsedSource = parseDealFromLog(sourceDeal);
+      const parsedTarget = parseDealFromLog(targetDeal);
+      if (
+        !canViewDeal(access, parsedSource.owner_id, parsedSource.pipeline_slug || 'default') ||
+        !canViewDeal(access, parsedTarget.owner_id, parsedTarget.pipeline_slug || 'default')
+      ) {
+        res.status(403).json({ status: 'error', message: 'Access denied to one or both deals' });
         return;
       }
       const existing = await dealAssociationsApi.getAssociations({ workspace_id: workspaceId, limit: 10000 }) as any;
@@ -150,6 +158,17 @@ router.delete(
       if (!access.hasAccess || access.permissions.deals !== 'edit') {
         res.status(403).json({ status: 'error', message: 'Access denied' });
         return;
+      }
+      if (!isElevatedRole(access.role)) {
+        const sourceDeal = await verifyDeal(workspaceId, Number(row.source_deal_id));
+        const targetDeal = await verifyDeal(workspaceId, Number(row.target_deal_id));
+        if (
+          (sourceDeal && !canViewDeal(access, parseDealFromLog(sourceDeal).owner_id, parseDealFromLog(sourceDeal).pipeline_slug || 'default')) ||
+          (targetDeal && !canViewDeal(access, parseDealFromLog(targetDeal).owner_id, parseDealFromLog(targetDeal).pipeline_slug || 'default'))
+        ) {
+          res.status(403).json({ status: 'error', message: 'Access denied to one or both deals' });
+          return;
+        }
       }
       const del = await dealAssociationsApi.deleteAssociation(id) as any;
       if (del.status !== 'success') {

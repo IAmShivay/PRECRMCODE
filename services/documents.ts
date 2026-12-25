@@ -17,6 +17,30 @@ export const DEAL_DOCUMENT_ALLOWED_FORMATS = ['pdf', 'jpg', 'jpeg', 'png', 'webp
 
 export const DEAL_DOCUMENT_STATUS = 'deal_document';
 
+export function matchesDocumentMagicBytes(mime: string, buffer: Buffer): boolean {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) return false;
+  switch (String(mime || '').trim().toLowerCase()) {
+    case 'application/pdf':
+      return buffer.length >= 5 && buffer.subarray(0, 5).equals(Buffer.from([0x25, 0x50, 0x44, 0x46, 0x2d]));
+    case 'image/jpeg':
+      return buffer.length >= 3 && buffer.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]));
+    case 'image/png':
+      return buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    case 'image/webp':
+      return (
+        buffer.length >= 12 &&
+        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+      );
+    case 'application/msword':
+      return buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]));
+    case 'application/vnd.openxmlformats-officedocument.wordprocessingml.document':
+      return buffer.length >= 4 && buffer.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    default:
+      return false;
+  }
+}
+
 export function normalizeDocumentKind(kind: unknown): string {
   return String(kind || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'document';
 }

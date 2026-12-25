@@ -1,4 +1,4 @@
-import type { WorkspaceAccess } from '../types/permissions';
+import { isElevatedRole, type WorkspaceAccess } from '../types/permissions';
 import { useWorkspaceAccess } from '../lib/useWorkspaceAccess';
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -56,16 +56,21 @@ type StageConfig = {
   slug: DealStage;
   label: string;
   color: string;
+  counts_as_conversion?: boolean;
 };
 
+function normalizeDocKind(kind: unknown): string {
+  return String(kind || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+}
+
 const DEFAULT_STAGES: StageConfig[] = [
-  { slug: 'new_lead', label: 'New Lead', color: '#111827' },
-  { slug: 'qualified', label: 'Qualified', color: '#059669' },
-  { slug: 'in_discussion', label: 'In Discussion', color: '#F59E0B' },
-  { slug: 'proposal', label: 'Proposal', color: '#4F46E5' },
-  { slug: 'negotiation', label: 'Negotiation', color: '#9333EA' },
-  { slug: 'won', label: 'Won', color: '#16A34A' },
-  { slug: 'lost', label: 'Lost', color: '#E11D48' },
+  { slug: 'new_lead', label: 'New Lead', color: '#111827', counts_as_conversion: false },
+  { slug: 'qualified', label: 'Qualified', color: '#059669', counts_as_conversion: false },
+  { slug: 'in_discussion', label: 'In Discussion', color: '#F59E0B', counts_as_conversion: false },
+  { slug: 'proposal', label: 'Proposal', color: '#4F46E5', counts_as_conversion: false },
+  { slug: 'negotiation', label: 'Negotiation', color: '#9333EA', counts_as_conversion: false },
+  { slug: 'won', label: 'Won', color: '#16A34A', counts_as_conversion: true },
+  { slug: 'lost', label: 'Lost', color: '#E11D48', counts_as_conversion: false },
 ];
 
 type StageCardStyle = {
@@ -353,7 +358,7 @@ function DealCard({
 
         <div className="flex items-start justify-between gap-2">
           <span className="text-gray-600 font-medium">Estimated Value:</span>
-          <span className="text-gray-200 font-semibold">
+          <span className="text-gray-900 font-semibold">
             {formatWorkspaceCurrency(Number(deal.value || 0), currency)}
           </span>
         </div>
@@ -361,7 +366,7 @@ function DealCard({
         {formattedDate && (
           <div className="flex items-start justify-between gap-2">
             <span className="text-gray-600 font-medium">Closure Date:</span>
-            <span className="text-gray-200">{formattedDate}</span>
+            <span className="text-gray-700">{formattedDate}</span>
           </div>
         )}
 
@@ -381,7 +386,7 @@ function DealCard({
                 e.stopPropagation();
                 navigate(`/leads/${deal.lead_id}`);
               }}
-              className="inline-flex items-center gap-1 text-[10px] font-medium text-gray-600 hover:text-gray-200 transition-colors"
+              className="inline-flex items-center gap-1 text-[10px] font-medium text-gray-600 hover:text-gray-900 transition-colors"
               title="View source lead"
             >
               <LinkIcon className="w-3 h-3" />
@@ -532,7 +537,7 @@ function CreateDealModal({
           name: form.name.trim(),
           value: valueNumber,
           contact: form.contact.trim(),
-          owner_id: access.role === 'admin' ? (form.owner_id ? Number(form.owner_id) : null) : access.user_id,
+          owner_id: isElevatedRole(access.role) ? (form.owner_id ? Number(form.owner_id) : null) : access.user_id,
           stage: form.stage,
           pipeline_slug: String(pipelineSlug || 'default'),
           expected_close_date: form.expected_close_date ? String(form.expected_close_date).trim() : null,
@@ -630,7 +635,7 @@ function CreateDealModal({
                   </label>
                   <select
                     aria-label="Assigned to"
-                    disabled={access.role !== 'admin'}
+                    disabled={!isElevatedRole(access.role)}
                     value={form.owner_id}
                     onChange={(e) => setForm((p) => ({ ...p, owner_id: e.target.value }))}
                     className="w-full px-3 py-2 rounded-lg border border-gray-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-gray-900/10 focus:border-gray-900 transition"
@@ -882,7 +887,7 @@ function EditDealModal({
   };
 
   const handleDelete = async () => {
-    if (!deal || access.role !== 'admin') return;
+    if (!deal || !isElevatedRole(access.role)) return;
     const token = getAuthToken();
     if (!token) {
       addToast('error', 'Authentication required');
@@ -998,7 +1003,7 @@ function EditDealModal({
                   </label>
                   <select
                     aria-label="Assigned to"
-                    disabled={access.role !== 'admin'}
+                    disabled={!isElevatedRole(access.role)}
                     value={form.owner_id}
                     onChange={(e) => setForm((p) => ({ ...p, owner_id: e.target.value }))}
                     className="w-full px-3 py-2 rounded-lg border border-gray-200 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-gray-900/10 focus:border-gray-900 transition"
@@ -1065,7 +1070,7 @@ function EditDealModal({
               {deal && deal.id && deal.workspace_id && (
                 <div className="rounded-xl border border-gray-200 bg-white p-3">
                   <div className="text-xs font-semibold text-gray-700 uppercase tracking-wide mb-2.5">Linked deals</div>
-                  <DealAssociations workspaceId={deal.workspace_id} dealId={deal.id} />
+                  <DealAssociations workspaceId={deal.workspace_id} dealId={deal.id} canEdit={access.permissions.deals === 'edit' && !submitting} />
                 </div>
               )}
             </div>
@@ -1074,7 +1079,7 @@ function EditDealModal({
 
         <div className="px-5 py-3 border-t border-gray-100 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            {access.role === 'admin' && <button
+            {isElevatedRole(access.role) && <button
               onClick={() => setShowDeleteConfirm(true)}
               className="px-4 py-2 rounded-lg border border-red-200 text-sm font-medium text-red-700 hover:bg-red-50 transition disabled:opacity-50"
               disabled={submitting || deleting}
@@ -1110,7 +1115,7 @@ function EditDealModal({
       </div>
 
       {/* Delete Confirmation Modal */}
-      {showDeleteConfirm && access.role === 'admin' && (
+      {showDeleteConfirm && isElevatedRole(access.role) && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center px-4">
           <div className="absolute inset-0 bg-black/60" onClick={() => setShowDeleteConfirm(false)} />
           <div 
@@ -1379,7 +1384,12 @@ function DealsBoard({ access }: { access: WorkspaceAccess }) {
   const [requiredDocuments, setRequiredDocuments] = React.useState<string[]>([]);
   const [stageConfiguration, setStageConfiguration] = React.useState<DealStageConfig[] | null>(null);
   const STAGES = React.useMemo<StageConfig[]>(() => stageConfiguration && stageConfiguration.length > 0
-    ? stageConfiguration.map((stage) => ({ slug: stage.slug, label: stage.name, color: stage.color }))
+    ? stageConfiguration.map((stage) => ({
+        slug: stage.slug,
+        label: stage.name,
+        color: stage.color,
+        counts_as_conversion: Boolean(stage.counts_as_conversion),
+      }))
     : DEFAULT_STAGES, [stageConfiguration]);
   const [loading, setLoading] = React.useState(false);
   const [members, setMembers] = React.useState<MemberOption[]>([]);
@@ -1567,18 +1577,15 @@ function DealsBoard({ access }: { access: WorkspaceAccess }) {
           }))
           .filter((p: { slug: string; name: string; }) => p.slug && p.name);
 
-        const withDefault = normalized.some((p) => p.slug === 'default')
-          ? normalized
-          : [{ id: 0, workspace_id: workspaceId, slug: 'default', name: 'Default' }, ...normalized];
-
-        setPipelines(withDefault);
+        setPipelines(normalized);
         setCurrentPipelineSlug((prev) => {
-          const next = String(prev || 'default').trim() || 'default';
-          return withDefault.some((p) => p.slug === next) ? next : 'default';
+          const next = String(prev || '').trim();
+          if (next && normalized.some((p) => p.slug === next)) return next;
+          return normalized[0]?.slug || '';
         });
       } catch (error: any) {
-        setPipelines([{ id: 0, workspace_id: workspaceId, slug: 'default', name: 'Default' }]);
-        setCurrentPipelineSlug('default');
+        setPipelines([]);
+        setCurrentPipelineSlug('');
         pushErrorOnce(error?.message || 'Failed to load pipelines');
       } finally {
         setPipelinesLoading(false);
@@ -1588,12 +1595,12 @@ function DealsBoard({ access }: { access: WorkspaceAccess }) {
   );
 
   React.useEffect(() => {
-    if (!currentWorkspace?.id) return;
+    if (!currentWorkspace?.id || !currentPipelineSlug) return;
     const controller = new AbortController();
     setStageConfiguration(null);
     setCustomFields([]);
     setRequiredDocuments([]);
-    // Load pipeline-specific stages. currentPipelineSlug may be 'default' on first render.
+    // Load pipeline-specific stages.
     void readPipelineConfiguration(currentWorkspace.id, currentPipelineSlug, controller.signal).then((configuration) => {
       if (!controller.signal.aborted) {
         setStageConfiguration(configuration?.stages ?? []);
@@ -1647,13 +1654,16 @@ function DealsBoard({ access }: { access: WorkspaceAccess }) {
   }, [currentWorkspace?.id, fetchMembers, fetchPipelines]);
 
   React.useEffect(() => {
-    if (!currentWorkspace?.id) return;
+    if (!currentWorkspace?.id || !currentPipelineSlug) {
+      if (!pipelinesLoading && pipelines.length === 0) setDeals([]);
+      return;
+    }
     const controller = new AbortController();
     const scope = `${currentWorkspace.id}:${currentPipelineSlug}`;
     void fetchDeals(currentWorkspace.id, currentPipelineSlug, controller.signal, loadedDealScope.current !== scope);
     loadedDealScope.current = scope;
     return () => controller.abort();
-  }, [currentWorkspace?.id, currentPipelineSlug, fetchDeals, access]);
+  }, [currentWorkspace?.id, currentPipelineSlug, fetchDeals, access, pipelinesLoading, pipelines.length]);
 
   React.useEffect(() => {
     if (editingDeal && !deals.some((deal) => deal.id === editingDeal.id)) {
@@ -1847,8 +1857,8 @@ function DealsBoard({ access }: { access: WorkspaceAccess }) {
       const targetStageConfig = stageConfiguration.find((s) => s.slug === targetStageSlug);
       const isConversionStage = Boolean(targetStageConfig?.counts_as_conversion);
       const reqDocs = isConversionStage ? requiredDocuments : [];
-      const attachedDocs = new Set((deal.documents || []).map((d) => String(d.kind || '').trim().toLowerCase()));
-      const hasMissingDocs = reqDocs.some((req) => !attachedDocs.has(req.toLowerCase()));
+      const attachedDocs = new Set((deal.documents || []).map((d) => normalizeDocKind(d.kind)).filter(Boolean));
+      const hasMissingDocs = reqDocs.some((req) => !attachedDocs.has(normalizeDocKind(req)));
 
       if (Object.keys(fieldErrors).length > 0 || hasMissingDocs) {
         setDraggingDealId(null);
@@ -1893,7 +1903,14 @@ function DealsBoard({ access }: { access: WorkspaceAccess }) {
     <div>
       <div className="sticky top-16 z-30 bg-white border-b border-gray-200 -mx-4 sm:-mx-6 lg:-mx-8 px-4 sm:px-6 lg:px-8 py-3">
         <div className="flex items-center justify-between gap-3">
-          <div><div className="text-lg sm:text-xl font-semibold text-gray-900">Deals</div>{access.role !== 'admin' && <p className="mt-1 text-xs text-gray-500">Only deals assigned to you · {access.permissions.deals === 'edit' ? 'Can edit and move' : 'View only'}</p>}</div>
+          <div>
+            <div className="text-lg sm:text-xl font-semibold text-gray-900">Deals</div>
+            {!isElevatedRole(access.role) && (
+              <p className="mt-1 text-xs text-gray-500">
+                {access.permissions.deals_scope === 'all' ? 'All workspace deals' : 'Only deals assigned to you'} · {access.permissions.deals === 'edit' ? 'Can edit and move' : 'View only'}
+              </p>
+            )}
+          </div>
 
           <button
             type="button"
@@ -2277,7 +2294,11 @@ function DealsBoard({ access }: { access: WorkspaceAccess }) {
             onDragLeave={() => setAutoScroll(0, 0)}
             onDrop={() => setAutoScroll(0, 0)}
           >
-            {stageConfiguration === null ? (
+            {!pipelinesLoading && pipelines.length === 0 ? (
+              <div className="w-full py-12 text-center text-sm text-gray-500">
+                No pipelines available for your account. Ask a workspace administrator for pipeline access.
+              </div>
+            ) : stageConfiguration === null ? (
               Array.from({ length: 4 }).map((_, i) => (
                 <div key={i} className="min-w-[280px] w-[320px] shrink-0 rounded-2xl border border-gray-200 bg-gray-50/50 animate-pulse">
                   <div className="px-4 py-3 border-b border-gray-200 flex items-center justify-between gap-3">
@@ -2380,7 +2401,7 @@ function DealsBoard({ access }: { access: WorkspaceAccess }) {
                               setEditingDeal(deal);
                               setEditOpen(true);
                             }}
-                            onDelete={access.role === 'admin' ? (dealId) => {
+                            onDelete={isElevatedRole(access.role) ? (dealId) => {
                               const dealToDelete = deals.find((d) => d.id === dealId);
                               if (dealToDelete) {
                                 setEditingDeal(dealToDelete);

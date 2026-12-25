@@ -532,10 +532,12 @@ export default function WorkspaceSettings() {
   }, [activeTab, loadLeadAutoReplySettings]);
 
   const fetchBalance = useCallback(async () => {
+    if (!currentWorkspace?.id) return;
+    if (getUserRole(currentWorkspace.id) !== 'admin') return;
     setLoadingBalance(true);
     setBalanceError(null);
     try {
-      const balance = await getEmailVerifierBalance();
+      const balance = await getEmailVerifierBalance(currentWorkspace.id);
       setEmailVerifierBalance({
         remaining_daily_credits: balance.remaining_daily_credits,
         remaining_instant_credits: balance.remaining_instant_credits,
@@ -549,7 +551,7 @@ export default function WorkspaceSettings() {
     } finally {
       setLoadingBalance(false);
     }
-  }, []);
+  }, [currentWorkspace?.id, getUserRole]);
 
   useEffect(() => {
     if (activeTab !== 'email') return;

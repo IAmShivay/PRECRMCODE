@@ -13,6 +13,7 @@ import {
   dealDocumentRow,
   documentPublicId,
   extensionForDocument,
+  matchesDocumentMagicBytes,
   newDocumentId,
   normalizeDocumentKind,
   parseDealDocumentRow,
@@ -20,11 +21,12 @@ import {
   sanitizeDocumentName,
 } from '../services/documents.js';
 import type { DealDocument } from '../types/index.js';
-import { dealsApi, dealPipelinesApi, dealStageHistoryApi, leadsApi, webhookLogsApi } from '../services/api.js';
+import { dealAssociationsApi, dealsApi, dealPipelinesApi, dealStageHistoryApi, leadsApi, webhookLogsApi } from '../services/api.js';
 import { ApiResponse, AuthenticatedRequest, AuthErrorResponse, DealCustomField, DealFieldValues, DealStageConfig } from '../types/index.js';
 import { validate, createDealSchema, updateDealSchema, createPipelineSchema, updatePipelineSchema, updateDealStagesSchema, updateDealConfigurationSchema, dealStageSlug } from '../utils/validation.js';
 import { DEAL_PRIORITIES, DEFAULT_PIPELINE_SLUG } from '../types/constants.js';
-import { createDealRecord, deleteWorkspacePipeline, parseDealFromLog, parseJson, parsePipelineFromLog, renameWorkspacePipeline } from '../services/deals.js';
+import { createDealRecord, deleteWorkspacePipeline, findWorkspacePipelineLog, parseDealFromLog, parseJson, parsePipelineFromLog, renameWorkspacePipeline } from '../services/deals.js';
+import { listAssociationsForDeal } from '../services/dealAssociations.js';
 import {
   getDealStageConfiguration,
   saveDealStageConfiguration,
@@ -173,7 +175,7 @@ router.put(['/stages', '/configuration'], authMiddleware, (req, res, next) => va
     }
     let saved: DealStageConfig[];
     const requiredDocuments = Array.isArray(req.body.required_documents)
-      ? req.body.required_documents.map((kind) => String(kind || '').trim().toLowerCase()).filter(Boolean)
+      ? [...new Set(req.body.required_documents.map((kind) => String(kind || '').trim()).filter(Boolean).map(normalizeDocumentKind))]
       : undefined;
     const resolvedRequiredDocuments = requiredDocuments ?? current.required_documents ?? [];
     if (pipelineSlug) {
@@ -572,14 +574,26 @@ router.post(
         res.status(403).json({ status: 'error', message: 'Assign deals to an existing workspace member. Only admins and managers can assign another person.' }); return;
       }
 
-      const pipelineSlug = req.body?.pipeline_slug ? String(req.body.pipeline_slug).trim() : 'default';
+      const pipelineSlug = req.body?.pipeline_slug ? String(req.body.pipeline_slug).trim() : DEFAULT_PIPELINE_SLUG;
       if (!hasPipelineAccess(access, pipelineSlug)) {
         res.status(403).json({ status: 'error', message: 'Access denied: You do not have access to this pipeline' }); return;
       }
-      const { stages, fields } = await getDealStageConfigurationForPipeline(workspaceId, pipelineSlug);
+      if (pipelineSlug !== DEFAULT_PIPELINE_SLUG) {
+        const pipelineLog = await findWorkspacePipelineLog(workspaceId, pipelineSlug);
+        if (!pipelineLog) {
+          res.status(400).json({ status: 'error', message: 'Pipeline not found' });
+          return;
+        }
+      }
+      const { stages, fields, required_documents: requiredDealDocuments } = await getDealStageConfigurationForPipeline(workspaceId, pipelineSlug);
       const stage = req.body?.stage ? String(req.body.stage) : stages[0]?.slug;
       if (!stage || !stages.some((item) => item.slug === stage)) {
         res.status(400).json({ status: 'error', message: 'Invalid stage' });
+        return;
+      }
+      const targetStageConfig = stages.find((item) => item.slug === stage);
+      if (targetStageConfig?.counts_as_conversion && Array.isArray(requiredDealDocuments) && requiredDealDocuments.length > 0) {
+        res.status(422).json({ status: 'error', message: `Required documents missing for this stage: ${requiredDealDocuments.join(', ')}` });
         return;
       }
 
@@ -692,35 +706,50 @@ router.put(
         return;
       }
 
+      if (req.body?.name !== undefined && !String(req.body.name).trim()) {
+        res.status(400).json({ status: 'error', message: 'Deal name cannot be empty' });
+        return;
+      }
       const currentDeal = parseDealFromLog(existingLog);
-      const effectivePipelineSlug = req.body?.pipeline_slug
-        ? String(req.body.pipeline_slug).trim()
-        : String(currentDeal.pipeline_slug || 'default');
-      const { stages, fields, required_documents: requiredDealDocuments } = await getDealStageConfigurationForPipeline(workspaceId, effectivePipelineSlug);
+      const currentPipelineSlug = String(currentDeal.pipeline_slug || DEFAULT_PIPELINE_SLUG);
+      const targetPipelineSlug = req.body?.pipeline_slug !== undefined
+        ? (String(req.body.pipeline_slug || DEFAULT_PIPELINE_SLUG).trim() || DEFAULT_PIPELINE_SLUG)
+        : currentPipelineSlug;
+      if (!canViewDeal(access, currentDeal.owner_id, currentPipelineSlug) || access.permissions.deals !== 'edit') {
+        res.status(403).json({ status: 'error', message: 'You can only edit deals assigned to you with edit access' }); return;
+      }
+      if (!hasPipelineAccess(access, targetPipelineSlug)) {
+        res.status(403).json({ status: 'error', message: 'Access denied: You do not have access to the target pipeline' }); return;
+      }
+      if (targetPipelineSlug !== DEFAULT_PIPELINE_SLUG && targetPipelineSlug !== currentPipelineSlug) {
+        const targetPipelineLog = await findWorkspacePipelineLog(workspaceId, targetPipelineSlug);
+        if (!targetPipelineLog) {
+          res.status(400).json({ status: 'error', message: 'Target pipeline not found' });
+          return;
+        }
+      }
+      const { stages, fields, required_documents: requiredDealDocuments } = await getDealStageConfigurationForPipeline(workspaceId, targetPipelineSlug);
       const nextStage = req.body?.stage ? String(req.body.stage) : undefined;
+      const effectiveStage = nextStage || currentDeal.stage;
       if (nextStage && !stages.some((item) => item.slug === nextStage)) {
         res.status(400).json({ status: 'error', message: 'Invalid stage' });
         return;
       }
-      if (!canViewDeal(access, currentDeal.owner_id, currentDeal.pipeline_slug || 'default') || access.permissions.deals !== 'edit') {
-        res.status(403).json({ status: 'error', message: 'You can only edit deals assigned to you with edit access' }); return;
+      if (targetPipelineSlug !== currentPipelineSlug && !stages.some((item) => item.slug === effectiveStage)) {
+        res.status(400).json({ status: 'error', message: 'Invalid stage for target pipeline' });
+        return;
       }
       if (req.body.owner_id !== undefined && req.body.owner_id !== currentDeal.owner_id) {
         if (!isElevatedRole(access.role) || (req.body.owner_id !== null && !await validDealAssignee(workspaceId, Number(req.body.owner_id)))) {
           res.status(403).json({ status: 'error', message: 'Only admins and managers can reassign deals to workspace members' }); return;
         }
       }
-      const targetPipelineSlug = req.body?.pipeline_slug !== undefined
-        ? (String(req.body.pipeline_slug || 'default').trim() || 'default')
-        : (currentDeal.pipeline_slug || 'default');
-      if (!hasPipelineAccess(access, targetPipelineSlug)) {
-        res.status(403).json({ status: 'error', message: 'Access denied: You do not have access to the target pipeline' }); return;
-      }
-      if (nextStage && nextStage !== currentDeal.stage) {
-        const targetStage = stages.find((item) => item.slug === nextStage);
-        const requiredKinds = requiredDealDocuments || [];
+      const changingStageOrPipeline = (nextStage && nextStage !== currentDeal.stage) || targetPipelineSlug !== currentPipelineSlug;
+      if (changingStageOrPipeline) {
+        const targetStage = stages.find((item) => item.slug === effectiveStage);
+        const requiredKinds = (requiredDealDocuments || []).map(normalizeDocumentKind).filter(Boolean);
         if (targetStage?.counts_as_conversion && requiredKinds.length > 0) {
-          const attachedKinds = new Set((await getDealDocuments(workspaceId, id, parseJson(existingLog?.payload))).map((doc) => String(doc.kind || '').toLowerCase()));
+          const attachedKinds = new Set((await getDealDocuments(workspaceId, id, parseJson(existingLog?.payload))).map((doc) => normalizeDocumentKind(doc.kind)));
           const missing = requiredKinds.filter((kind) => !attachedKinds.has(kind));
           if (missing.length > 0) {
             res.status(422).json({ status: 'error', message: `Required documents missing for this stage: ${missing.join(', ')}` }); return;
@@ -890,7 +919,7 @@ router.delete(
 
       const deleteRes = (await dealsApi.deleteDeal(id)) as ApiResponse<any>;
       
-      if (deleteRes?.status === 'success' || deleteRes?.status === 'failed') {
+      if (deleteRes?.status === 'success') {
         const docRows = await getDealDocumentRows(workspaceId, id).catch(() => []);
         const cloud = cloudinaryClient();
         for (const docRow of docRows) {
@@ -903,6 +932,47 @@ router.delete(
             }).catch(() => undefined);
           }
         }
+
+        const associations = await listAssociationsForDeal(workspaceId, id).catch(() => []);
+        for (const assoc of associations) {
+          if (assoc?.id) {
+            await dealAssociationsApi.deleteAssociation(Number(assoc.id)).catch(() => undefined);
+          }
+        }
+
+        const historyRes = (await webhookLogsApi.getWebhookLogs({
+          workspace_id: workspaceId,
+          lead_id: id,
+          status: 'deal_stage_history',
+          limit: 1000,
+          bypassCache: true,
+        }).catch(() => null)) as ApiResponse<any> | null;
+        if (historyRes?.status === 'success' && historyRes.data) {
+          const historyRows = Array.isArray(historyRes.data) ? historyRes.data : [historyRes.data];
+          for (const row of historyRows) {
+            if (row?.id && Number(row.workspace_id) === workspaceId && String(row.status) === 'deal_stage_history' && Number(row.lead_id) === id) {
+              await webhookLogsApi.deleteWebhookLog(Number(row.id)).catch(() => undefined);
+            }
+          }
+        }
+
+        const profileEventId = `customer_profile_deal_${id}`;
+        const profileRes = (await webhookLogsApi.getWebhookLogs({
+          workspace_id: workspaceId,
+          status: 'customer_profile',
+          event_id: profileEventId,
+          limit: 50,
+          bypassCache: true,
+        }).catch(() => null)) as ApiResponse<any> | null;
+        if (profileRes?.status === 'success' && profileRes.data) {
+          const profileRows = Array.isArray(profileRes.data) ? profileRes.data : [profileRes.data];
+          for (const row of profileRows) {
+            if (row?.id && Number(row.workspace_id) === workspaceId && String(row.status) === 'customer_profile' && String(row.event_id) === profileEventId) {
+              await webhookLogsApi.deleteWebhookLog(Number(row.id)).catch(() => undefined);
+            }
+          }
+        }
+
         res.json({ status: 'success', message: 'Deal deleted successfully' });
       } else {
         res.status(500).json({ status: 'error', message: 'Failed to delete deal' });
@@ -955,9 +1025,14 @@ router.post(
         return;
       }
       const data = String(req.body.data || '');
-      const actualBytes = Buffer.byteLength(data, 'base64');
+      const fileBuffer = Buffer.from(data, 'base64');
+      const actualBytes = fileBuffer.length;
       if (actualBytes <= 0 || actualBytes > DEAL_DOCUMENT_MAX_BYTES || actualBytes !== Number(req.body.size)) {
         res.status(400).json({ status: 'error', message: 'File size is outside the allowed range' });
+        return;
+      }
+      if (!matchesDocumentMagicBytes(mime, fileBuffer)) {
+        res.status(400).json({ status: 'error', message: 'File content does not match the declared file type' });
         return;
       }
       const docId = newDocumentId();
@@ -997,7 +1072,10 @@ router.post(
       };
       const createResponse = (await webhookLogsApi.createWebhookLog(dealDocumentRow(found.workspaceId, id, document, now))) as ApiResponse<any>;
       if (createResponse?.status !== 'success') {
-        await cloud.uploader.destroy(publicId, { resource_type: document.resource_type }).catch(() => undefined);
+        await cloud.uploader.destroy(publicId, {
+          resource_type: document.resource_type === 'image' ? 'image' : 'raw',
+          type: 'private',
+        }).catch(() => undefined);
         res.status(500).json({ status: 'error', message: 'Failed to save document' });
         return;
       }
@@ -1070,12 +1148,13 @@ router.get(
         return;
       }
       const resourceType = document.resource_type === 'image' ? 'image' : 'raw';
+      const format = resourceType === 'raw' ? '' : (DEAL_DOCUMENT_MIME_EXTENSIONS[document.mime] || 'jpg');
       let signedUrl: string | null = null;
       try {
         signedUrl = cloud.utils.private_download_url(
           document.storage_path,
-          DEAL_DOCUMENT_MIME_EXTENSIONS[document.mime] || 'pdf',
-          { resource_type: resourceType, expires_at: Math.floor(Date.now() / 1000) + 900 }
+          format,
+          { resource_type: resourceType, type: 'private', attachment: true, expires_at: Math.floor(Date.now() / 1000) + 900 }
         );
       } catch {
         signedUrl = null;
@@ -1145,8 +1224,9 @@ router.delete(
           return;
         }
       }
-      const storedPath = row ? parseDealDocumentRow(row)?.storage_path || '' : legacyDoc?.storage_path || '';
-      const storedResourceType = parseDealDocumentRow(row)?.resource_type === 'image' ? 'image' : 'raw';
+      const targetDoc = row ? parseDealDocumentRow(row) : legacyDoc;
+      const storedPath = targetDoc?.storage_path || '';
+      const storedResourceType = targetDoc?.resource_type === 'image' ? 'image' : 'raw';
       const cloud = cloudinaryClient();
       if (storedPath && cloud) {
         await cloud.uploader.destroy(storedPath, { resource_type: storedResourceType, type: 'private' }).catch(() => undefined);

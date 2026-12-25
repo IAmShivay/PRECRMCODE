@@ -1,3 +1,5 @@
+import dns from 'dns';
+import net from 'net';
 import nodemailer from 'nodemailer';
 import { webhookLogsApi } from './api.js';
 import { ApiResponse, WebhookLog } from '../types/index.js';
@@ -462,7 +464,16 @@ function normalizeEmailList(value: unknown, fieldName: string): string[] {
 
 function isMaskedPasswordInput(value: string): boolean {
   const normalized = String(value || '').trim();
-  return normalized.includes('*');
+  return /^\*{4,}$/.test(normalized);
+}
+
+function assertWebhookLogWriteSuccess(response: any, context: string): void {
+  if (!response || response.status !== 'success') {
+    throw new LeadEmailError(
+      response?.message || response?.error || `Failed to save ${context}`,
+      false
+    );
+  }
 }
 
 function escapeHtml(value: string): string {
@@ -792,25 +803,97 @@ function ensureHttpsAttachmentUrl(url: string): void {
   }
 }
 
-function isLocalOrPrivateHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase();
-  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return true;
-  if (host.endsWith('.local')) return true;
+function isPrivateIpv4(ip: string): boolean {
+  const parts = ip.split('.').map((part) => Number(part));
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+    return true;
+  }
+  const [a = 0, b = 0, c = 0] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+  if (a === 169 && b === 254) return true; // Link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  if (a >= 224) return true; // Multicast / reserved / broadcast
+  return false;
+}
 
-  const ipv4Match = host.match(/^(\d{1,3}\.){3}\d{1,3}$/);
-  if (ipv4Match) {
-    const parts = host.split('.').map((part) => Number(part));
-    if (parts.length !== 4 || parts.some((part) => part < 0 || part > 255)) return true;
-    const first = parts[0];
-    const second = parts[1];
-    if (first === 10) return true;
-    if (first === 127) return true;
-    if (first === 192 && second === 168) return true;
-    if (first === 172 && typeof second === 'number' && second >= 16 && second <= 31) return true;
-    if (first === 169 && second === 254) return true;
+function isPrivateOrReservedIp(rawIp: string): boolean {
+  const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] || '';
+  const family = net.isIP(ip);
+  if (family === 4) return isPrivateIpv4(ip);
+  if (family !== 6) return true;
+
+  if (ip === '::' || ip === '::1') return true;
+  if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA fc00::/7
+  if (/^fe[89ab]/.test(ip)) return true; // Link-local fe80::/10
+  if (/^fe[c-f]/.test(ip)) return true; // Deprecated site-local fec0::/10
+  if (ip.startsWith('ff')) return true; // Multicast ff00::/8
+
+  const mappedDotted = ip.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (mappedDotted && mappedDotted[1]) {
+    return isPrivateIpv4(mappedDotted[1]);
+  }
+  const mappedHex = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (mappedHex && mappedHex[1] && mappedHex[2]) {
+    const hi = parseInt(mappedHex[1], 16);
+    const lo = parseInt(mappedHex[2], 16);
+    return isPrivateIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+  }
+  if (ip.startsWith('0:0:0:0:0:0:0:')) {
+    return true;
+  }
+  return false;
+}
+
+function isLocalOrPrivateHostname(hostname: string): boolean {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    return true;
+  }
+  // Reject obfuscated IPv4 encodings (single decimal integer, hex, or octal octets)
+  if (/^\d+$/.test(host) || /^0x[0-9a-f]+$/i.test(host)) return true;
+  if (host.split('.').length === 4 && host.split('.').every((part) => /^0[0-7]+$/.test(part) || /^\d+$/.test(part) || /^0x[0-9a-f]+$/i.test(part))) {
+    if (net.isIP(host) === 0) return true;
+  }
+  if (net.isIP(host) !== 0) {
+    return isPrivateOrReservedIp(host);
+  }
+  return false;
+}
+
+export async function assertSafePublicHttpsUrl(url: string): Promise<URL> {
+  ensureHttpsAttachmentUrl(url);
+  const parsed = new URL(url);
+  const cleanHost = String(parsed.hostname || '').replace(/^\[|\]$/g, '');
+  if (net.isIP(cleanHost) !== 0) {
+    if (isPrivateOrReservedIp(cleanHost)) {
+      throw new LeadEmailError(`Attachment URL host is not allowed: ${url}`, false);
+    }
+    return parsed;
   }
 
-  return false;
+  let records: dns.LookupAddress[];
+  try {
+    records = await dns.promises.lookup(cleanHost, { all: true, verbatim: true });
+  } catch {
+    throw new LeadEmailError(`Attachment URL host could not be resolved: ${cleanHost}`, false);
+  }
+
+  if (!records || records.length === 0) {
+    throw new LeadEmailError(`Attachment URL host could not be resolved: ${cleanHost}`, false);
+  }
+  for (const record of records) {
+    if (isPrivateOrReservedIp(record.address)) {
+      throw new LeadEmailError(`Attachment URL resolved to a disallowed address: ${cleanHost}`, false);
+    }
+  }
+  return parsed;
 }
 
 function inferMimeFromFilename(filename: string): string | null {
@@ -885,6 +968,7 @@ async function getLatestWebhookLog(
     workspace_id: params.workspaceId,
     status: params.status,
     event_id: params.eventId,
+    cache: 'no-store',
     ...(params.source ? { source: params.source } : {}),
   })) as ApiResponse<WebhookLog[]>;
 
@@ -1092,7 +1176,7 @@ export async function upsertWorkspaceSmtpConfig(
   const payload = JSON.stringify(normalized);
 
   if (stored.logId) {
-    await webhookLogsApi.updateWebhookLog(stored.logId, {
+    const updateRes = await webhookLogsApi.updateWebhookLog(stored.logId, {
       workspace_id: workspaceId,
       lead_id: 0,
       source: SMTP_CONFIG_SOURCE,
@@ -1101,8 +1185,9 @@ export async function upsertWorkspaceSmtpConfig(
       payload,
       status: WORKSPACE_SMTP_CONFIG_STATUS,
     });
+    assertWebhookLogWriteSuccess(updateRes, 'SMTP configuration');
   } else {
-    await webhookLogsApi.createWebhookLog({
+    const createRes = await webhookLogsApi.createWebhookLog({
       workspace_id: workspaceId,
       lead_id: 0,
       source: SMTP_CONFIG_SOURCE,
@@ -1112,6 +1197,7 @@ export async function upsertWorkspaceSmtpConfig(
       status: WORKSPACE_SMTP_CONFIG_STATUS,
       created_at: nowIso,
     });
+    assertWebhookLogWriteSuccess(createRes, 'SMTP configuration');
   }
 
   workspaceAutoReplyReadyCache.delete(workspaceId);
@@ -1157,7 +1243,7 @@ export async function upsertLeadAutoReplyTemplate(
   const payload = JSON.stringify(normalized);
 
   if (stored.logId) {
-    await webhookLogsApi.updateWebhookLog(stored.logId, {
+    const updateRes = await webhookLogsApi.updateWebhookLog(stored.logId, {
       workspace_id: workspaceId,
       lead_id: 0,
       source: LEAD_AUTOREPLY_SOURCE,
@@ -1166,8 +1252,9 @@ export async function upsertLeadAutoReplyTemplate(
       payload,
       status: LEAD_AUTOREPLY_TEMPLATE_STATUS,
     });
+    assertWebhookLogWriteSuccess(updateRes, 'lead auto-reply template');
   } else {
-    await webhookLogsApi.createWebhookLog({
+    const createRes = await webhookLogsApi.createWebhookLog({
       workspace_id: workspaceId,
       lead_id: 0,
       source: LEAD_AUTOREPLY_SOURCE,
@@ -1177,6 +1264,7 @@ export async function upsertLeadAutoReplyTemplate(
       status: LEAD_AUTOREPLY_TEMPLATE_STATUS,
       created_at: nowIso,
     });
+    assertWebhookLogWriteSuccess(createRes, 'lead auto-reply template');
   }
 
   workspaceAutoReplyReadyCache.delete(workspaceId);
@@ -1235,7 +1323,7 @@ export async function upsertLeadNotificationTemplate(
   const payload = JSON.stringify(normalized);
 
   if (stored.logId) {
-    await webhookLogsApi.updateWebhookLog(stored.logId, {
+    const updateRes = await webhookLogsApi.updateWebhookLog(stored.logId, {
       workspace_id: workspaceId,
       lead_id: 0,
       source: LEAD_NOTIFICATION_SOURCE,
@@ -1244,8 +1332,9 @@ export async function upsertLeadNotificationTemplate(
       payload,
       status: LEAD_NOTIFICATION_TEMPLATE_STATUS,
     });
+    assertWebhookLogWriteSuccess(updateRes, 'lead notification template');
   } else {
-    await webhookLogsApi.createWebhookLog({
+    const createRes = await webhookLogsApi.createWebhookLog({
       workspace_id: workspaceId,
       lead_id: 0,
       source: LEAD_NOTIFICATION_SOURCE,
@@ -1255,6 +1344,7 @@ export async function upsertLeadNotificationTemplate(
       status: LEAD_NOTIFICATION_TEMPLATE_STATUS,
       created_at: nowIso,
     });
+    assertWebhookLogWriteSuccess(createRes, 'lead notification template');
   }
 
   return normalized;
@@ -1297,7 +1387,7 @@ export async function upsertLeadAssignmentTemplate(
   const payload = JSON.stringify(normalized);
 
   if (stored.logId) {
-    await webhookLogsApi.updateWebhookLog(stored.logId, {
+    const updateRes = await webhookLogsApi.updateWebhookLog(stored.logId, {
       workspace_id: workspaceId,
       lead_id: 0,
       source: LEAD_ASSIGNMENT_SOURCE,
@@ -1306,8 +1396,9 @@ export async function upsertLeadAssignmentTemplate(
       payload,
       status: LEAD_ASSIGNMENT_TEMPLATE_STATUS,
     });
+    assertWebhookLogWriteSuccess(updateRes, 'lead assignment template');
   } else {
-    await webhookLogsApi.createWebhookLog({
+    const createRes = await webhookLogsApi.createWebhookLog({
       workspace_id: workspaceId,
       lead_id: 0,
       source: LEAD_ASSIGNMENT_SOURCE,
@@ -1317,6 +1408,7 @@ export async function upsertLeadAssignmentTemplate(
       status: LEAD_ASSIGNMENT_TEMPLATE_STATUS,
       created_at: nowIso,
     });
+    assertWebhookLogWriteSuccess(createRes, 'lead assignment template');
   }
 
   return normalized;
@@ -1325,27 +1417,56 @@ export async function upsertLeadAssignmentTemplate(
 async function fetchAttachmentWithLimits(
   attachment: LeadAutoReplyTemplateAttachment
 ): Promise<PreparedAttachment> {
-  ensureHttpsAttachmentUrl(attachment.url);
+  const MAX_REDIRECTS = 3;
+  let currentUrl = attachment.url;
+  let response: globalThis.Response | null = null;
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), ATTACHMENT_TIMEOUT_MS);
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    await assertSafePublicHttpsUrl(currentUrl);
 
-  let response: globalThis.Response;
-  try {
-    response = await fetch(attachment.url, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-    });
-  } catch (error) {
-    clearTimeout(timeoutId);
-    if (isRetryableNetworkError(error)) {
-      throw new LeadEmailError('Attachment fetch failed due to network error', true);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), ATTACHMENT_TIMEOUT_MS);
+
+    try {
+      response = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+    } catch (error) {
+      clearTimeout(timeoutId);
+      if (isRetryableNetworkError(error)) {
+        throw new LeadEmailError('Attachment fetch failed due to network error', true);
+      }
+      throw new LeadEmailError('Attachment fetch failed', false);
     }
-    throw new LeadEmailError('Attachment fetch failed', false);
+
+    clearTimeout(timeoutId);
+
+    if (
+      response.status === 301 ||
+      response.status === 302 ||
+      response.status === 303 ||
+      response.status === 307 ||
+      response.status === 308
+    ) {
+      const location = response.headers.get('location');
+      if (!location) {
+        throw new LeadEmailError(`Attachment redirect missing Location header for ${attachment.filename}`, false);
+      }
+      if (hop === MAX_REDIRECTS) {
+        throw new LeadEmailError(`Attachment URL exceeded maximum redirects for ${attachment.filename}`, false);
+      }
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+
+    break;
   }
 
-  clearTimeout(timeoutId);
+  if (!response) {
+    throw new LeadEmailError('Attachment fetch failed', false);
+  }
 
   if (!response.ok) {
     const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
@@ -1896,6 +2017,7 @@ async function hasAnyLeadEmailJobLog(workspaceId: number, eventId: string): Prom
     limit: 10,
     sort: 'id',
     order: 'desc',
+    cache: 'no-store',
   })) as ApiResponse<WebhookLog[]>;
 
   if (response.status !== 'success' || !response.data) return false;
@@ -1916,6 +2038,7 @@ async function hasCompletedLeadEmailJob(
     limit: 10,
     sort: 'id',
     order: 'desc',
+    cache: 'no-store',
   })) as ApiResponse<WebhookLog[]>;
 
   if (response.status !== 'success' || !response.data) return false;
@@ -2188,8 +2311,11 @@ export async function processOneLeadAutoReplyEmailJob(workerId = `local-${proces
   if (staleLog) {
     const stalePayload = parseLeadAutoReplyJobPayload(staleLog.payload);
     if (stalePayload) {
+      const nextAttempts = Number(stalePayload.attempts || 0) + 1;
+      const terminal = nextAttempts >= LEAD_EMAIL_JOB_MAX_ATTEMPTS;
       const requeuedPayload: LeadAutoReplyJobPayload = {
         ...stalePayload,
+        attempts: nextAttempts,
         nextRunAt: new Date().toISOString(),
         lastErrorAt: new Date().toISOString(),
       };
@@ -2198,14 +2324,18 @@ export async function processOneLeadAutoReplyEmailJob(workerId = `local-${proces
         Number(staleLog.id),
         buildLeadJobLogUpdate(staleLog, {
           payload: JSON.stringify(requeuedPayload),
-          status: LEAD_EMAIL_JOB_PENDING,
-          error: 'Requeued stale lead email job',
+          status: terminal ? LEAD_EMAIL_JOB_FAILED : LEAD_EMAIL_JOB_PENDING,
+          error: terminal
+            ? `Exceeded max attempts (${LEAD_EMAIL_JOB_MAX_ATTEMPTS}) after repeated stale worker recovery`
+            : 'Requeued stale lead email job',
         })
       );
 
-      logLeadEmailWorkerInfo('Requeued stale job', {
+      logLeadEmailWorkerInfo(terminal ? 'Marked stale job failed (max attempts reached)' : 'Requeued stale job', {
         logId: staleLog.id,
         eventId: staleLog.event_id,
+        attempts: nextAttempts,
+        terminal,
       });
       return true;
     }

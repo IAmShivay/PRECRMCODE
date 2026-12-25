@@ -1,61 +1,62 @@
 import { Router, Request, Response } from 'express';
 import crypto from 'crypto';
+import jwt from 'jsonwebtoken';
 import { usersApi } from '../services/api.js';
-import { hashPassword, verifyPassword, generateToken } from '../utils/authHelpers.js';
+import {
+  hashPassword,
+  verifyPassword,
+  verifyDummyPassword,
+  isLegacyPasswordHash,
+  isVerifiedSuperAdmin,
+  getJwtSecret,
+  generateToken,
+} from '../utils/authHelpers.js';
 import { User, SignupBody, LoginBody, AuthResponse, AuthErrorResponse, ApiResponse, JWTPayload } from '../types/index.js';
 import {
   buildFacebookAuthOAuthUrl,
-  createFacebookAuthStateToken,
-  verifyFacebookAuthStateToken,
   exchangeCodeForUserAccessToken,
   getFacebookAuthRedirectUri,
   getFacebookUserProfile,
 } from '../services/facebook.js';
-import { validate, loginSchema, signupSchema } from '../utils/validation.js';
+import {
+  validate,
+  loginSchema,
+  signupSchema,
+  adminResetPasswordSchema,
+} from '../utils/validation.js';
+import { authMiddleware } from '../middleware/auth.js';
+import {
+  loginRateLimiter,
+  signupRateLimiter,
+  oauthRateLimiter,
+  adminResetPasswordRateLimiter,
+} from '../middleware/rateLimiter.js';
+import { logJson, maskEmail } from '../utils/logger.js';
 
 const router: Router = Router();
 
-function getRequestOrigin(req: Request): string {
-  const proto = (String(req.get('x-forwarded-proto') || req.protocol || 'http').split(',')[0] || 'http').trim();
-  const host = (String(req.get('x-forwarded-host') || req.get('host') || 'localhost:3006').split(',')[0] || 'localhost:3006').trim();
-  return `${proto}://${host}`;
+const AUTH_FB_STATE_AUDIENCE = 'scraft_auth_facebook';
+const AUTH_FB_STATE_TTL = '10m';
+const MAX_CONSUMED_JTIS = 5_000;
+const consumedAuthStateJtis = new Map<string, number>();
+
+const OAUTH_EXCHANGE_TTL_MS = 60 * 1000;
+const MAX_OAUTH_EXCHANGE_CODES = 1_000;
+const oauthExchangeCodes = new Map<string, { token: string; user: User; expiresAt: number }>();
+
+function toMySqlDatetime(value?: string | Date): string {
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value.trim())) {
+    return value.trim();
+  }
+  const d = value instanceof Date ? value : value ? new Date(String(value)) : new Date();
+  if (Number.isNaN(d.getTime())) {
+    return new Date().toISOString().replace('T', ' ').slice(0, 19);
+  }
+  return d.toISOString().replace('T', ' ').slice(0, 19);
 }
 
 function getCreatedAt(): string {
-  return new Date().toISOString().replace('T', ' ').slice(0, 19);
-}
-
-function getAppOrigin(requestOrigin: string): string {
-  const explicit = String(process.env.APP_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (explicit) return explicit;
-
-  const publicBase = String(process.env.PUBLIC_BASE_URL || '').trim().replace(/\/+$/, '');
-  if (publicBase) {
-    try {
-      const url = new URL(publicBase);
-      const hostname = String(url.hostname || '');
-      if (!hostname.startsWith('api.')) {
-        return url.toString().replace(/\/+$/, '');
-      }
-    } catch {
-    }
-  }
-  const candidates = [publicBase, requestOrigin].filter(Boolean);
-
-  for (const candidate of candidates) {
-    try {
-      const url = new URL(candidate);
-      const hostname = String(url.hostname || '');
-      if (hostname.startsWith('api.')) {
-        const rest = hostname.slice('api.'.length);
-        url.hostname = `app.${rest}`;
-        return url.toString().replace(/\/+$/, '');
-      }
-    } catch {
-    }
-  }
-
-  return (publicBase || requestOrigin || '').replace(/\/+$/, '');
+  return toMySqlDatetime(new Date());
 }
 
 function normalizeOrigin(input: string): string | null {
@@ -63,6 +64,7 @@ function normalizeOrigin(input: string): string | null {
   if (!raw) return null;
   try {
     const url = new URL(raw);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
     return url.origin;
   } catch {
     return null;
@@ -83,21 +85,137 @@ function computeAppOriginFromApiOrigin(origin: string): string | null {
   }
 }
 
-function resolveAllowedReturnToOrigins(requestOrigin: string): Set<string> {
+function getTrustedBaseOrigin(): string {
+  const candidates = [
+    process.env.APP_BASE_URL,
+    process.env.APP_URL,
+    process.env.FRONTEND_URL,
+    process.env.PUBLIC_BASE_URL,
+  ];
+  for (const candidate of candidates) {
+    const normalized = normalizeOrigin(String(candidate || ''));
+    if (!normalized) continue;
+    try {
+      const url = new URL(normalized);
+      if (url.hostname.startsWith('api.')) {
+        const derived = computeAppOriginFromApiOrigin(normalized);
+        if (derived) return derived;
+      }
+      return url.origin;
+    } catch {
+      continue;
+    }
+  }
+  return process.env.NODE_ENV === 'production'
+    ? 'https://app.breaktheice.in'
+    : 'http://localhost:3000';
+}
+
+function getTrustedApiOrigin(): string {
+  const candidates = [process.env.PUBLIC_BASE_URL, process.env.API_BASE_URL];
+  for (const candidate of candidates) {
+    const normalized = normalizeOrigin(String(candidate || ''));
+    if (normalized) return normalized;
+  }
+  return `http://localhost:${Number(process.env.PORT) || 3006}`;
+}
+
+function resolveAllowedReturnToOrigins(): Set<string> {
   const allowed = new Set<string>();
-  const explicit = normalizeOrigin(String(process.env.APP_BASE_URL || ''));
-  if (explicit) allowed.add(explicit);
+  const envLists = [
+    process.env.CORS_ALLOWED_ORIGINS,
+    process.env.ALLOWED_ORIGINS,
+  ];
+  for (const rawList of envLists) {
+    for (const item of String(rawList || '').split(',')) {
+      const normalized = normalizeOrigin(item);
+      if (normalized) allowed.add(normalized);
+    }
+  }
 
-  const publicOrigin = normalizeOrigin(String(process.env.PUBLIC_BASE_URL || ''));
-  if (publicOrigin) allowed.add(publicOrigin);
+  for (const envKey of ['APP_BASE_URL', 'PUBLIC_BASE_URL', 'APP_URL', 'FRONTEND_URL'] as const) {
+    const normalized = normalizeOrigin(String(process.env[envKey] || ''));
+    if (!normalized) continue;
+    allowed.add(normalized);
+    const derivedApp = computeAppOriginFromApiOrigin(normalized);
+    if (derivedApp) allowed.add(derivedApp);
+  }
 
-  const reqOrigin = normalizeOrigin(requestOrigin);
-  if (reqOrigin) allowed.add(reqOrigin);
+  allowed.add('https://breaktheice.in');
+  allowed.add('https://www.breaktheice.in');
+  allowed.add('https://app.breaktheice.in');
 
-  const appFromApi = computeAppOriginFromApiOrigin(requestOrigin);
-  if (appFromApi) allowed.add(appFromApi);
+  if (process.env.NODE_ENV !== 'production') {
+    allowed.add('http://localhost:3000');
+    allowed.add('http://127.0.0.1:3000');
+  }
 
   return allowed;
+}
+
+function createAuthFacebookState(action: 'login' | 'signup', returnTo?: string): string {
+  return jwt.sign(
+    {
+      action,
+      ...(returnTo ? { returnTo } : {}),
+    },
+    getJwtSecret(),
+    {
+      algorithm: 'HS256',
+      audience: AUTH_FB_STATE_AUDIENCE,
+      expiresIn: AUTH_FB_STATE_TTL,
+      jwtid: crypto.randomUUID(),
+    }
+  );
+}
+
+function consumeAuthFacebookState(state: string): { action: 'login' | 'signup'; returnTo?: string } {
+  const decoded = jwt.verify(state, getJwtSecret(), {
+    algorithms: ['HS256'],
+    audience: AUTH_FB_STATE_AUDIENCE,
+  }) as jwt.JwtPayload;
+
+  const jti = String(decoded.jti || '').trim();
+  const action = decoded.action === 'signup' ? 'signup' : decoded.action === 'login' ? 'login' : null;
+  if (!jti || !action) {
+    throw new Error('invalid_state');
+  }
+
+  const now = Date.now();
+  for (const [key, expiresAt] of consumedAuthStateJtis) {
+    if (expiresAt <= now) consumedAuthStateJtis.delete(key);
+  }
+  if (consumedAuthStateJtis.has(jti)) {
+    throw new Error('state_replayed');
+  }
+  if (consumedAuthStateJtis.size >= MAX_CONSUMED_JTIS) {
+    const oldest = consumedAuthStateJtis.keys().next().value;
+    if (oldest !== undefined) consumedAuthStateJtis.delete(oldest);
+  }
+  const expMs = typeof decoded.exp === 'number' ? decoded.exp * 1000 : now + 10 * 60 * 1000;
+  consumedAuthStateJtis.set(jti, expMs);
+
+  const returnTo =
+    typeof decoded.returnTo === 'string' && normalizeOrigin(decoded.returnTo)
+      ? normalizeOrigin(decoded.returnTo) || undefined
+      : undefined;
+
+  return { action, ...(returnTo ? { returnTo } : {}) };
+}
+
+function storeOAuthExchangeCode(token: string, user: User): string {
+  const now = Date.now();
+  for (const [key, entry] of oauthExchangeCodes) {
+    if (entry.expiresAt <= now) oauthExchangeCodes.delete(key);
+  }
+  while (oauthExchangeCodes.size >= MAX_OAUTH_EXCHANGE_CODES) {
+    const oldest = oauthExchangeCodes.keys().next().value;
+    if (oldest === undefined) break;
+    oauthExchangeCodes.delete(oldest);
+  }
+  const code = crypto.randomBytes(32).toString('hex');
+  oauthExchangeCodes.set(code, { token, user, expiresAt: now + OAUTH_EXCHANGE_TTL_MS });
+  return code;
 }
 
 export const login = async (req: Request<{}, {}, LoginBody>, res: Response<AuthResponse | AuthErrorResponse>): Promise<void> => {
@@ -105,50 +223,51 @@ export const login = async (req: Request<{}, {}, LoginBody>, res: Response<AuthR
     const { email, password } = req.body || {};
 
     if (!email || !password) {
-      const errorRes: AuthErrorResponse = {
+      res.status(400).json({
         success: false,
         status: 'error',
         error: 'Email and password are required',
-      };
-      res.status(400).json(errorRes);
+      });
       return;
     }
 
     const normalizedEmail: string = String(email).toLowerCase().trim();
-    const trimmedPassword: string = String(password).trim();
+    const rawPassword: string = String(password);
+    const trimmedPassword: string = rawPassword.trim();
 
     const searchResponse = await usersApi.searchUserByEmail(normalizedEmail) as ApiResponse<User[]>;
+    const foundUser: User | undefined =
+      searchResponse.status === 'success' && Array.isArray(searchResponse.data)
+        ? searchResponse.data[0]
+        : undefined;
 
-    if (searchResponse.status !== 'success' || !searchResponse.data || searchResponse.data.length === 0) {
-      const errorRes: AuthErrorResponse = {
-        success: false,
-        status: 'error',
-        error: 'No account found with this email',
-      };
-      res.status(401).json(errorRes);
-      return;
-    }
-
-    const foundUser: User | undefined = searchResponse.data[0];
     if (!foundUser) {
-      const errorRes: AuthErrorResponse = {
+      verifyDummyPassword();
+      res.status(401).json({
         success: false,
         status: 'error',
-        error: 'No account found with this email',
-      };
-      res.status(401).json(errorRes);
+        error: 'Invalid email or password',
+      });
       return;
     }
-    const storedPassword: string = (foundUser.password || '').trim();
 
-    if (!verifyPassword(trimmedPassword, storedPassword)) {
-      const errorRes: AuthErrorResponse = {
+    const storedPassword: string = String(foundUser.password || '').trim();
+    if (!verifyPassword(rawPassword, storedPassword)) {
+      res.status(401).json({
         success: false,
         status: 'error',
-        error: 'Incorrect password',
-      };
-      res.status(401).json(errorRes);
+        error: 'Invalid email or password',
+      });
       return;
+    }
+
+    // Transparently upgrade legacy SHA-256 hashes to salted scrypt on login.
+    if (isLegacyPasswordHash(storedPassword)) {
+      try {
+        await usersApi.updateUser(foundUser.id, { password: hashPassword(trimmedPassword) });
+      } catch (rehashError) {
+        console.warn('[Auth] Failed to upgrade legacy password hash for user', foundUser.id, (rehashError as Error)?.message);
+      }
     }
 
     const userForToken: JWTPayload = {
@@ -167,23 +286,21 @@ export const login = async (req: Request<{}, {}, LoginBody>, res: Response<AuthR
 
     const token: string = generateToken(userForToken);
 
-    const successRes: AuthResponse = {
+    res.json({
       success: true,
       status: 'success',
       data: {
         user,
         token,
       },
-    };
-    res.json(successRes);
+    });
   } catch (error) {
     console.error('Error in POST /api/auth/login:', error);
-    const errorRes: AuthErrorResponse = {
+    res.status(500).json({
       success: false,
       status: 'error',
       error: 'Login failed',
-    };
-    res.status(500).json(errorRes);
+    });
   }
 };
 
@@ -192,47 +309,63 @@ export const signup = async (req: Request<{}, {}, SignupBody>, res: Response<Aut
     const { name, email, password, accepted_terms, accepted_terms_at } = req.body || {};
 
     if (!name || !email || !password) {
-      const errorRes: AuthErrorResponse = {
+      res.status(400).json({
         success: false,
         status: 'error',
         error: 'Name, email, and password are required',
-      };
-      res.status(400).json(errorRes);
+      });
       return;
     }
 
     const normalizedEmail: string = String(email).toLowerCase().trim();
+    const trimmedPassword: string = String(password).trim();
 
     const existing = await usersApi.searchUserByEmail(normalizedEmail) as ApiResponse<User[]>;
     if (existing.status === 'success' && existing.data && existing.data.length > 0) {
-      const errorRes: AuthErrorResponse = {
+      res.status(409).json({
         success: false,
         status: 'error',
         error: 'An account with this email already exists',
-      };
-      res.status(409).json(errorRes);
+      });
       return;
     }
 
-    const hashedPassword: string = hashPassword(String(password));
-
+    const hashedPassword: string = hashPassword(trimmedPassword);
     const createdAt = getCreatedAt();
+    const normalizedAcceptedTerms = Number(accepted_terms ? 1 : 0);
+    const normalizedAcceptedTermsAt = accepted_terms_at ? toMySqlDatetime(String(accepted_terms_at)) : createdAt;
 
-    const createResponse = await usersApi.createUser({
+    let createResponse = await usersApi.createUser({
       name,
       email: normalizedEmail,
       password: hashedPassword,
       created_at: createdAt,
+      accepted_terms: normalizedAcceptedTerms,
+      accepted_terms_at: normalizedAcceptedTermsAt,
     });
+
+    // Fallback if upstream schema does not yet expose accepted_terms columns.
+    const createMsg = String((createResponse as any)?.message || (createResponse as any)?.error || '').toLowerCase();
+    if (
+      createResponse.status !== 'success' &&
+      (createMsg.includes('accepted_terms') || createMsg.includes('unknown column'))
+    ) {
+      console.warn('[Auth] Retrying user creation without accepted_terms columns due to schema mismatch');
+      createResponse = await usersApi.createUser({
+        name,
+        email: normalizedEmail,
+        password: hashedPassword,
+        created_at: createdAt,
+      });
+    }
 
     const createdUserId = (createResponse as any)?.id ?? (createResponse as any)?.data?.id;
     if (createResponse.status !== 'success' || !createdUserId) {
-      const errorRes: AuthErrorResponse = {
+      res.status(500).json({
         success: false,
         status: 'error',
         error: createResponse.message || 'Failed to create user',
-      };
-      res.status(500).json(errorRes);
+      });
       return;
     }
 
@@ -246,29 +379,27 @@ export const signup = async (req: Request<{}, {}, SignupBody>, res: Response<Aut
       name,
       email: normalizedEmail,
       created_at: createdAt,
-      accepted_terms: Number(accepted_terms || 0),
-      accepted_terms_at: String(accepted_terms_at || '').trim(),
+      accepted_terms: normalizedAcceptedTerms,
+      accepted_terms_at: normalizedAcceptedTermsAt,
     };
 
     const token: string = generateToken(userForToken);
 
-    const successRes: AuthResponse = {
+    res.status(201).json({
       success: true,
       status: 'success',
       data: {
         user,
         token,
       },
-    };
-    res.status(201).json(successRes);
+    });
   } catch (error) {
     console.error('Error in POST /api/users:', error);
-    const errorRes: AuthErrorResponse = {
+    res.status(500).json({
       success: false,
       status: 'error',
       error: 'Failed to create user',
-    };
-    res.status(500).json(errorRes);
+    });
   }
 };
 
@@ -276,7 +407,7 @@ export const signup = async (req: Request<{}, {}, SignupBody>, res: Response<Aut
  * Start Facebook OAuth flow for user authentication (login or signup).
  * Route: GET /api/auth/facebook/start
  */
-router.get('/auth/facebook/start', async (req: Request, res: Response): Promise<void> => {
+router.get('/auth/facebook/start', oauthRateLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const { action } = req.query as { action?: string };
 
@@ -289,19 +420,18 @@ router.get('/auth/facebook/start', async (req: Request, res: Response): Promise<
       return;
     }
 
-    const requestOrigin = getRequestOrigin(req);
-    const redirectUri = getFacebookAuthRedirectUri(requestOrigin);
+    const redirectUri = getFacebookAuthRedirectUri(getTrustedApiOrigin());
     const returnToRaw = String((req.query as any)?.return_to || (req.query as any)?.returnTo || '').trim();
     const returnToOrigin = normalizeOrigin(returnToRaw);
-    const allowedReturnTo = resolveAllowedReturnToOrigins(requestOrigin);
+    const allowedReturnTo = resolveAllowedReturnToOrigins();
     const safeReturnTo = returnToOrigin && allowedReturnTo.has(returnToOrigin) ? returnToOrigin : undefined;
-    const state = createFacebookAuthStateToken(action as 'login' | 'signup', safeReturnTo);
+    const state = createAuthFacebookState(action as 'login' | 'signup', safeReturnTo);
     const authUrl = buildFacebookAuthOAuthUrl(redirectUri, state);
 
     res.json({
       status: 'success',
       data: {
-        authUrl: authUrl,
+        authUrl,
       },
     });
   } catch (error) {
@@ -318,7 +448,10 @@ router.get('/auth/facebook/start', async (req: Request, res: Response): Promise<
  * Facebook OAuth callback handler for user authentication.
  * Route: GET /api/auth/facebook/callback
  */
-router.get('/auth/facebook/callback', async (req: Request, res: Response): Promise<void> => {
+router.get('/auth/facebook/callback', oauthRateLimiter, async (req: Request, res: Response): Promise<void> => {
+  const allowedOrigins = resolveAllowedReturnToOrigins();
+  let appRedirectBase = getTrustedBaseOrigin().replace(/\/+$/, '');
+
   try {
     const { code, state, error: fbError, error_description } = req.query as {
       code?: string;
@@ -327,83 +460,45 @@ router.get('/auth/facebook/callback', async (req: Request, res: Response): Promi
       error_description?: string;
     };
 
-    const requestOrigin = getRequestOrigin(req);
-    const decodedState = state
-      ? (() => {
-          try {
-            return verifyFacebookAuthStateToken(String(state));
-          } catch {
-            return null;
-          }
-        })()
-      : null;
+    if (!code || !state) {
+      res.redirect(`${appRedirectBase}/login?error=${encodeURIComponent('missing_code_or_state')}`);
+      return;
+    }
 
-    const appRedirectBase = (
-      decodedState?.returnTo ||
-      getAppOrigin(requestOrigin) ||
-      ''
-    ).replace(/\/+$/, '');
+    const decodedState = consumeAuthFacebookState(String(state));
+    if (decodedState.returnTo && allowedOrigins.has(decodedState.returnTo)) {
+      appRedirectBase = decodedState.returnTo.replace(/\/+$/, '');
+    }
 
     if (fbError) {
       console.error('Facebook OAuth error:', fbError, error_description);
-      const redirectUrl = `${appRedirectBase}/login?error=${encodeURIComponent(
-        fbError
-      )}`;
-      res.redirect(redirectUrl);
+      res.redirect(`${appRedirectBase}/login?error=${encodeURIComponent(String(fbError))}`);
       return;
-    }
-
-    if (!code || !state) {
-      const redirectUrl = `${appRedirectBase}/login?error=${encodeURIComponent(
-        'missing_code_or_state'
-      )}`;
-      res.redirect(redirectUrl);
-      return;
-    }
-
-    if (!decodedState) {
-      throw new Error('invalid_state');
     }
 
     const { action } = decodedState;
-    const redirectUri = getFacebookAuthRedirectUri(requestOrigin);
+    const redirectUri = getFacebookAuthRedirectUri(getTrustedApiOrigin());
 
-    // Exchange code for access token
     const token = await exchangeCodeForUserAccessToken(String(code), redirectUri);
-
-    // Get user profile from Facebook
     const fbProfile = await getFacebookUserProfile(token.access_token);
 
     if (!fbProfile.email) {
-      const redirectUrl = `${appRedirectBase}/login?error=${encodeURIComponent(
-        'email_required'
-      )}`;
-      res.redirect(redirectUrl);
+      res.redirect(`${appRedirectBase}/login?error=${encodeURIComponent('email_required')}`);
       return;
     }
 
     const normalizedEmail = fbProfile.email.toLowerCase().trim();
-
-    // Check if user exists
     const existingUserResponse = await usersApi.searchUserByEmail(normalizedEmail) as ApiResponse<User[]>;
-    const existingUser = existingUserResponse.status === 'success' && existingUserResponse.data && existingUserResponse.data.length > 0
-      ? existingUserResponse.data[0]
-      : null;
+    const existingUser =
+      existingUserResponse.status === 'success' && existingUserResponse.data && existingUserResponse.data.length > 0
+        ? existingUserResponse.data[0]
+        : null;
 
     if (action === 'login') {
       if (!existingUser) {
-        const redirectUrl = `${appRedirectBase}/login?error=${encodeURIComponent(
-          'no_account_found'
-        )}`;
-        res.redirect(redirectUrl);
+        res.redirect(`${appRedirectBase}/login?error=${encodeURIComponent('no_account_found')}`);
         return;
       }
-
-      // Generate token for existing user
-      const userForToken: JWTPayload = {
-        id: existingUser.id,
-        email: existingUser.email,
-      };
 
       const user: User = {
         id: existingUser.id,
@@ -413,157 +508,138 @@ router.get('/auth/facebook/callback', async (req: Request, res: Response): Promi
         accepted_terms: existingUser.accepted_terms,
         accepted_terms_at: existingUser.accepted_terms_at,
       };
-
-      const jwtToken = generateToken(userForToken);
-
-      // Redirect to login success page with token
-      const redirectUrl = `${appRedirectBase}/login?token=${encodeURIComponent(
-        jwtToken
-      )}&user=${encodeURIComponent(JSON.stringify(user))}`;
-      res.redirect(redirectUrl);
-      return;
-    } else {
-      // Signup flow
-      if (existingUser) {
-        // User already exists, log them in instead
-        const userForToken: JWTPayload = {
-          id: existingUser.id,
-          email: existingUser.email,
-        };
-
-        const user: User = {
-          id: existingUser.id,
-          name: existingUser.name,
-          email: existingUser.email,
-          created_at: existingUser.created_at || new Date().toISOString(),
-          accepted_terms: existingUser.accepted_terms,
-          accepted_terms_at: existingUser.accepted_terms_at,
-        };
-
-        const jwtToken = generateToken(userForToken);
-
-        const redirectUrl = `${appRedirectBase}/login?token=${encodeURIComponent(
-          jwtToken
-        )}&user=${encodeURIComponent(JSON.stringify(user))}`;
-        res.redirect(redirectUrl);
-        return;
-      }
-
-      // Create new user
-      // Generate a random password since Facebook auth doesn't provide one
-      // The password won't be used for Facebook-authenticated users
-      const randomPassword = crypto.randomBytes(32).toString('hex');
-      const hashedPassword = hashPassword(randomPassword);
-
-      const createdAt = getCreatedAt();
-
-      const createResponse = await usersApi.createUser({
-        name: fbProfile.name || normalizedEmail.split('@')[0],
-        email: normalizedEmail,
-        password: hashedPassword,
-        created_at: createdAt,
-      });
-
-      const createdUserId = (createResponse as any)?.id ?? (createResponse as any)?.data?.id;
-      if (createResponse.status !== 'success' || !createdUserId) {
-        const redirectUrl = `${appRedirectBase}/signup?error=${encodeURIComponent(
-          'failed_to_create_account'
-        )}`;
-        res.redirect(redirectUrl);
-        return;
-      }
-
-      const userForToken: JWTPayload = {
-        id: Number(createdUserId),
-        email: normalizedEmail,
-      };
-
-      const user: User = {
-        id: Number(createdUserId),
-        name: fbProfile.name ?? normalizedEmail.split('@')[0] ?? 'User',
-        email: normalizedEmail,
-        created_at: createdAt,
-        accepted_terms: 0,
-        accepted_terms_at: '',
-      };
-
-      const jwtToken = generateToken(userForToken);
-
-      // Redirect to signup success (workspace creation)
-      const redirectUrl = `${appRedirectBase}/login?token=${encodeURIComponent(
-        jwtToken
-      )}&user=${encodeURIComponent(JSON.stringify(user))}`;
-      res.redirect(redirectUrl);
+      const jwtToken = generateToken({ id: existingUser.id, email: existingUser.email });
+      const exchangeCode = storeOAuthExchangeCode(jwtToken, user);
+      res.redirect(`${appRedirectBase}/login#oauth_code=${encodeURIComponent(exchangeCode)}`);
       return;
     }
+
+    // Signup flow: never auto-merge / auto-login an existing email/password account.
+    if (existingUser) {
+      res.redirect(`${appRedirectBase}/login?error=${encodeURIComponent('account_exists_use_password')}`);
+      return;
+    }
+
+    const randomPassword = crypto.randomBytes(32).toString('hex');
+    const hashedPassword = hashPassword(randomPassword);
+    const createdAt = getCreatedAt();
+
+    const createResponse = await usersApi.createUser({
+      name: fbProfile.name || normalizedEmail.split('@')[0],
+      email: normalizedEmail,
+      password: hashedPassword,
+      created_at: createdAt,
+    });
+
+    const createdUserId = (createResponse as any)?.id ?? (createResponse as any)?.data?.id;
+    if (createResponse.status !== 'success' || !createdUserId) {
+      res.redirect(`${appRedirectBase}/signup?error=${encodeURIComponent('failed_to_create_account')}`);
+      return;
+    }
+
+    const user: User = {
+      id: Number(createdUserId),
+      name: fbProfile.name ?? normalizedEmail.split('@')[0] ?? 'User',
+      email: normalizedEmail,
+      created_at: createdAt,
+      accepted_terms: 0,
+      accepted_terms_at: '',
+    };
+    const jwtToken = generateToken({ id: Number(createdUserId), email: normalizedEmail });
+    const exchangeCode = storeOAuthExchangeCode(jwtToken, user);
+    res.redirect(`${appRedirectBase}/login#oauth_code=${encodeURIComponent(exchangeCode)}`);
   } catch (error: any) {
     console.error('Error in GET /api/auth/facebook/callback:', error);
-
-    const fallbackOrigin =
-      String(process.env.APP_BASE_URL || '').trim() ||
-      getAppOrigin(getRequestOrigin(req)) ||
-      'http://localhost:3006';
-    const appRedirectBase = fallbackOrigin.replace(/\/+$/, '');
-
-    const message =
-      error?.message && typeof error.message === 'string'
-        ? error.message
+    const rawMessage = String(error?.message || '');
+    const safeErrorCode =
+      rawMessage === 'invalid_state' || rawMessage === 'state_replayed'
+        ? rawMessage
         : 'oauth_failed';
-
-    const redirectUrl = `${appRedirectBase}/login?error=${encodeURIComponent(
-      message
-    )}`;
-    res.redirect(redirectUrl);
+    res.redirect(`${appRedirectBase}/login?error=${encodeURIComponent(safeErrorCode)}`);
   }
 });
 
-router.post('/users', validate(signupSchema), signup);
-router.post('/auth/login', validate(loginSchema), login);
+/**
+ * Exchange single-use OAuth code for JWT session (avoids exposing JWT in URLs).
+ * Route: POST /api/auth/oauth/exchange
+ */
+router.post('/auth/oauth/exchange', oauthRateLimiter, (req: Request, res: Response<AuthResponse | AuthErrorResponse>): void => {
+  const code = String((req.body as any)?.code || '').trim();
+  if (!code) {
+    res.status(400).json({
+      success: false,
+      status: 'error',
+      error: 'OAuth exchange code is required',
+    });
+    return;
+  }
+
+  const entry = oauthExchangeCodes.get(code);
+  oauthExchangeCodes.delete(code);
+
+  if (!entry || entry.expiresAt <= Date.now()) {
+    res.status(401).json({
+      success: false,
+      status: 'error',
+      error: 'Invalid or expired OAuth code',
+    });
+    return;
+  }
+
+  res.json({
+    success: true,
+    status: 'success',
+    data: {
+      user: entry.user,
+      token: entry.token,
+    },
+  });
+});
+
+router.post('/users', signupRateLimiter, validate(signupSchema), signup);
+router.post('/auth/login', loginRateLimiter, validate(loginSchema), login);
 
 // ============ ADMIN: RESET USER PASSWORD ============
-import { authMiddleware } from '../middleware/auth.js';
-
-const SUPER_ADMIN_EMAIL = 'scraftstudio@gmail.com';
-
 router.post(
   '/auth/admin/reset-password',
   authMiddleware,
+  adminResetPasswordRateLimiter,
+  validate(adminResetPasswordSchema),
   async (req: Request, res: Response): Promise<void> => {
     try {
       const adminUser = (req as any).user as JWTPayload;
-      if (!adminUser?.email || adminUser.email.toLowerCase() !== SUPER_ADMIN_EMAIL) {
+      if (!(await isVerifiedSuperAdmin(adminUser?.id))) {
         res.status(403).json({ status: 'error', message: 'Only the super admin can reset passwords' });
         return;
       }
 
-      const { user_id, new_password } = req.body || {};
-      if (!user_id || !new_password) {
-        res.status(400).json({ status: 'error', message: 'user_id and new_password are required' });
-        return;
-      }
+      const { user_id, new_password } = req.body as { user_id: number; new_password: string };
+      const targetUserId = Number(user_id);
 
-      if (String(new_password).trim().length < 6) {
-        res.status(400).json({ status: 'error', message: 'Password must be at least 6 characters' });
-        return;
-      }
-
-      const targetUser = await usersApi.getUserById(Number(user_id)) as ApiResponse<User>;
-      if (targetUser.status !== 'success' || !targetUser.data) {
+      const targetUser = await usersApi.getUserById(targetUserId) as ApiResponse<User>;
+      const targetRecord = Array.isArray(targetUser.data) ? targetUser.data[0] : targetUser.data;
+      if (targetUser.status !== 'success' || !targetRecord) {
         res.status(404).json({ status: 'error', message: 'User not found' });
         return;
       }
 
-      const hashedPassword = hashPassword(String(new_password).trim());
-      const updateResponse = await usersApi.updateUser(Number(user_id), { password: hashedPassword });
+      const hashedPassword = hashPassword(String(new_password));
+      const updateResponse = await usersApi.updateUser(targetUserId, { password: hashedPassword });
 
       if ((updateResponse as any).status !== 'success') {
         res.status(500).json({ status: 'error', message: 'Failed to reset password' });
         return;
       }
 
+      logJson('warn', 'super_admin_password_reset', {
+        actorUserId: adminUser.id,
+        targetUserId,
+        targetEmail: maskEmail(targetRecord.email),
+      });
+
       res.json({
         status: 'success',
-        message: `Password reset successfully for ${targetUser.data.email}`,
+        message: `Password reset successfully for ${targetRecord.email}`,
       });
     } catch (error) {
       console.error('Error in POST /api/auth/admin/reset-password:', error);

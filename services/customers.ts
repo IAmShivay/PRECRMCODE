@@ -10,7 +10,7 @@ import {
   Lead,
   StoredDealLog,
 } from '../types/index.js';
-import { getDealStageConfiguration } from './dealStages.js';
+import { getWorkspaceConversionStagesByPipeline, type WorkspaceConversionStages } from './dealStages.js';
 
 const CUSTOMER_PROFILE_STATUS = 'customer_profile';
 
@@ -106,7 +106,21 @@ export function applyCustomerProfiles(
   });
 }
 
-function convertedOrderFromLog(log: StoredDealLog, workspaceId: number, conversionStages: Set<string>): {
+function isConversionStage(
+  pipelineSlug: string,
+  stage: string,
+  conversionStages: Set<string> | WorkspaceConversionStages,
+): boolean {
+  if (conversionStages instanceof Set) return conversionStages.has(stage);
+  const stages = conversionStages.byPipeline.get(pipelineSlug) ?? conversionStages.defaultStages;
+  return stages.has(stage);
+}
+
+function convertedOrderFromLog(
+  log: StoredDealLog,
+  workspaceId: number,
+  conversionStages: Set<string> | WorkspaceConversionStages,
+): {
   leadId?: number;
   contact: string;
   order: CustomerOrder;
@@ -114,7 +128,8 @@ function convertedOrderFromLog(log: StoredDealLog, workspaceId: number, conversi
   if (Number(log.workspace_id) !== workspaceId || log.status !== 'deal') return null;
   const payload = parsePayload(log.payload);
   const dealId = validId(log.id);
-  if (!payload || !conversionStages.has(text(payload.stage)) || !dealId) return null;
+  const pipelineSlug = text(payload?.pipeline_slug) || 'default';
+  if (!payload || !isConversionStage(pipelineSlug, text(payload.stage), conversionStages) || !dealId) return null;
 
   const rawValue = Number(payload.value);
   const leadId = validId(payload.lead_id) || validId(log.lead_id);
@@ -125,14 +140,19 @@ function convertedOrderFromLog(log: StoredDealLog, workspaceId: number, conversi
       deal_id: dealId,
       deal_name: text(payload.name) || `Deal ${dealId}`,
       value: Number.isFinite(rawValue) && rawValue >= 0 ? rawValue : 0,
-      pipeline_slug: text(payload.pipeline_slug) || 'default',
+      pipeline_slug: pipelineSlug,
       won_at: timestamp(payload.converted_at) || timestamp(payload.won_at) || timestamp(payload.updated_at) || timestamp(payload.created_at) || timestamp(log.created_at),
       items: [],
     },
   };
 }
 
-export function buildCustomers(workspaceId: number, dealLogs: StoredDealLog[], leads: Lead[], conversionStages: Set<string> = new Set(['won'])): Customer[] {
+export function buildCustomers(
+  workspaceId: number,
+  dealLogs: StoredDealLog[],
+  leads: Lead[],
+  conversionStages: Set<string> | WorkspaceConversionStages = new Set(['won']),
+): Customer[] {
   const leadById = new Map(
     leads
       .filter((lead) => Number(lead.workspace_id) === workspaceId)
@@ -190,8 +210,7 @@ export function buildCustomers(workspaceId: number, dealLogs: StoredDealLog[], l
 }
 
 export async function getConvertedLeadIdsForWorkspace(workspaceId: number): Promise<Set<number>> {
-  const { stages } = await getDealStageConfiguration(workspaceId);
-  const conversionStages = new Set(stages.filter((stage) => stage.counts_as_conversion).map((stage) => stage.slug));
+  const conversionStages = await getWorkspaceConversionStagesByPipeline(workspaceId);
   const dealsResponse = await dealsApi.getDeals({ workspace_id: workspaceId, limit: 10000 }) as ApiResponse<StoredDealLog[]>;
   if (dealsResponse.status !== 'success') throw new Error('Failed to load converted deals');
   const ids = new Set<number>();
@@ -203,8 +222,7 @@ export async function getConvertedLeadIdsForWorkspace(workspaceId: number): Prom
 }
 
 export async function getCustomersForWorkspace(workspaceId: number, access?: WorkspaceAccess): Promise<Customer[]> {
-  const { stages } = await getDealStageConfiguration(workspaceId);
-  const conversionStages = new Set(stages.filter((stage) => stage.counts_as_conversion).map((stage) => stage.slug));
+  const conversionStages = await getWorkspaceConversionStagesByPipeline(workspaceId);
   const dealsResponse = await dealsApi.getDeals({ workspace_id: workspaceId, limit: 10000 }) as ApiResponse<StoredDealLog[]>;
   if (dealsResponse.status !== 'success') {
     throw new Error('Failed to load converted deals');
@@ -295,5 +313,13 @@ export async function updateCustomerProfile(
     : await webhookLogsApi.createWebhookLog(body);
   if (result.status !== 'success') throw new Error('Failed to save customer profile');
 
-  return applyCustomerProfiles([customer], [{ ...body, id: existing?.id }], workspaceId)[0] || null;
+  const baseCustomer: Customer = {
+    ...customer,
+    ...(customer.lead_email ? { email: customer.lead_email } : { email: undefined }),
+    ...(customer.lead_phone ? { phone: customer.lead_phone } : { phone: undefined }),
+    address: '',
+    custom_fields: [],
+    orders: customer.orders.map((order) => ({ ...order, items: [] })),
+  };
+  return applyCustomerProfiles([baseCustomer], [{ ...body, id: existing?.id }], workspaceId)[0] || null;
 }

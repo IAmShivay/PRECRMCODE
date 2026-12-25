@@ -58,6 +58,10 @@ function debugLog(...args: unknown[]): void {
   }
 }
 
+function redactApiKey(text: string): string {
+  return String(text || '').replace(/([?&]key=)[^&\s]+/gi, '$1[redacted]');
+}
+
 /**
  * Verify an email address using Reoon Email Verifier API
  * 
@@ -101,7 +105,7 @@ export async function verifyEmail(
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error(`[EmailVerifier] API error: ${response.status} - ${errorText}`);
+      console.error(`[EmailVerifier] API error: ${response.status} - ${redactApiKey(errorText)}`);
       throw new Error(`Reoon API error: ${response.status} ${response.statusText}`);
     }
 
@@ -117,7 +121,7 @@ export async function verifyEmail(
 
     return data;
   } catch (error: any) {
-    console.error('[EmailVerifier] Failed to verify email:', error);
+    console.error('[EmailVerifier] Failed to verify email:', redactApiKey(String(error?.message || error)));
     
     // Handle timeout errors specifically
     if (error.name === 'AbortError' || error.code === 'UND_ERR_CONNECT_TIMEOUT') {
@@ -130,7 +134,7 @@ export async function verifyEmail(
     }
     
     // Re-throw other errors
-    throw error;
+    throw new Error(redactApiKey(String(error?.message || 'Failed to verify email')));
   }
 }
 
@@ -148,16 +152,24 @@ export async function getBalance(): Promise<EmailVerifierBalance> {
   debugLog('[EmailVerifier] Checking API balance');
 
   try {
-    const response = await fetch(url.toString(), {
-      method: 'GET',
-      headers: {
-        'Accept': 'application/json',
-      },
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    let response: Response;
+    try {
+      response = await fetch(url.toString(), {
+        method: 'GET',
+        headers: {
+          'Accept': 'application/json',
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
 
     if (!response.ok) {
       const errorText = await response.text();
-      console.error(`[EmailVerifier] Balance API error: ${response.status} - ${errorText}`);
+      console.error(`[EmailVerifier] Balance API error: ${response.status} - ${redactApiKey(errorText)}`);
       throw new Error(`Reoon Balance API error: ${response.status} ${response.statusText}`);
     }
 
@@ -169,9 +181,12 @@ export async function getBalance(): Promise<EmailVerifierBalance> {
     });
 
     return data;
-  } catch (error) {
-    console.error('[EmailVerifier] Failed to check balance:', error);
-    throw error;
+  } catch (error: any) {
+    console.error('[EmailVerifier] Failed to check balance:', redactApiKey(String(error?.message || error)));
+    if (error?.name === 'AbortError' || error?.code === 'UND_ERR_CONNECT_TIMEOUT') {
+      throw new Error('Email verification balance request timed out. Please try again.');
+    }
+    throw new Error(redactApiKey(String(error?.message || 'Failed to check balance')));
   }
 }
 

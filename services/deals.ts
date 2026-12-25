@@ -13,7 +13,7 @@ import type { ApiResponse, Deal, DealFieldValues, DealStageConfig, Workspace } f
 import { formatWorkspaceCurrency } from '../utils/currency.js';
 import { formatMySqlDateTimeUtc } from '../lib/validation.js';
 import { emitAutomationEvent } from './automations/engine.js';
-import { isWonStage } from './dealStages.js';
+import { deletePipelineStageConfiguration, isWonStage } from './dealStages.js';
 
 const PRIORITY_SLUGS = new Set<string>(DEAL_PRIORITIES);
 
@@ -159,7 +159,8 @@ export async function deleteWorkspacePipeline(workspaceId: number, slug: string)
   if (!log) return false;
 
   const response = (await dealPipelinesApi.deletePipeline(Number(log.id))) as ApiResponse<any>;
-  if (response.status !== 'success' && response.status !== 'failed') throw new Error('Failed to delete pipeline');
+  if (response.status !== 'success') throw new Error('Failed to delete pipeline');
+  await deletePipelineStageConfiguration(workspaceId, slug).catch(() => undefined);
   return true;
 }
 

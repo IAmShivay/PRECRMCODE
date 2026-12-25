@@ -3,6 +3,7 @@ import { User, Workspace, WorkspaceMember, AuthSession, ApiError } from '../comp
 import {
   createUser,
   loginUser,
+  exchangeOAuthCode,
   refreshAuthToken as apiRefreshAuthToken,
   getCurrentUser as apiGetCurrentUser,
   updateCurrentUser as apiUpdateCurrentUser,
@@ -34,6 +35,7 @@ interface AuthContextType {
   isLoading: boolean;
   isAuthenticated: boolean;
   login: (email: string, password: string) => Promise<void>;
+  completeOAuthLogin: (code: string) => Promise<void>;
   signup: (name: string, email: string, password: string, acceptedTerms: boolean) => Promise<void>;
   createWorkspace: (name: string) => Promise<void>;
   updateUserProfile: (updates: Partial<Pick<User, 'name' | 'email' | 'accepted_terms' | 'accepted_terms_at'>>) => Promise<User>;
@@ -332,6 +334,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const completeOAuthLogin = useCallback(async (code: string) => {
+    try {
+      const response = await exchangeOAuthCode(code);
+      if (!response || !response.success || !response.data?.token || !response.data?.user) {
+        throw new ApiError(response?.error || 'OAuth sign-in failed. Please try again.', 401);
+      }
+
+      const authUser = response.data.user;
+      setUser(authUser);
+      saveUser(authUser);
+      saveAuthToken(response.data.token);
+      setAuthToken(response.data.token);
+
+      const workspacesResponse = await readWorkspaces();
+      if (workspacesResponse.status === 'success' && workspacesResponse.data) {
+        const userWorkspaces = workspacesResponse.data;
+        setWorkspaces(userWorkspaces);
+        saveWorkspaces(userWorkspaces);
+
+        if (userWorkspaces.length > 0) {
+          setCurrentWorkspaceState(userWorkspaces[0]);
+          saveCurrentWorkspace(userWorkspaces[0].id);
+          try {
+            const membersResponse = await getWorkspaceMembers(userWorkspaces[0].id);
+            if (membersResponse.status === 'success' && membersResponse.data) {
+              setWorkspaceMembers(membersResponse.data);
+            }
+            lastLoadedMembersWsIdRef.current = userWorkspaces[0].id;
+          } catch (err) {
+            console.error('Failed to load workspace members on OAuth login:', err);
+          }
+        }
+      }
+    } catch (error) {
+      if (error instanceof ApiError) {
+        throw error;
+      }
+      throw new ApiError('OAuth sign-in failed. Please try again.');
+    }
+  }, []);
+
   const signup = useCallback(async (name: string, email: string, password: string, acceptedTerms: boolean) => {
     try {
       if (!acceptedTerms) {
@@ -543,6 +586,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     isLoading,
     isAuthenticated: !!user,
     login,
+    completeOAuthLogin,
     signup,
     createWorkspace,
     updateUserProfile,

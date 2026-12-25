@@ -7,6 +7,8 @@ import {
   UserGroupIcon,
 } from '@heroicons/react/24/outline';
 import { useAuth } from '../contexts/AuthContext';
+import { useWorkspaceAccess } from '../lib/useWorkspaceAccess';
+import { isElevatedRole } from '../types/permissions';
 import CustomerDetails from '../components/CustomerDetails';
 import type { Customer } from '../components/types';
 import { readCustomers } from '../lib/api-client';
@@ -22,7 +24,8 @@ function formatDate(value: string): string {
 }
 
 export default function CustomersPage() {
-  const { currentWorkspace, getUserRole } = useAuth();
+  const { currentWorkspace } = useAuth();
+  const { access } = useWorkspaceAccess(currentWorkspace?.id);
   const [customers, setCustomers] = React.useState<Customer[]>([]);
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState('');
@@ -205,7 +208,7 @@ export default function CustomersPage() {
       {selectedCustomer && (
         <div ref={detailsRef}>
           <CustomerDetails
-            canEdit={Boolean(workspaceId && getUserRole(workspaceId) === 'admin')}
+            canEdit={Boolean(access && isElevatedRole(access.role))}
             customer={selectedCustomer}
             currency={currency}
             onSaved={(saved) => setCustomers((current) => current.map((item) => item.id === saved.id ? saved : item))}

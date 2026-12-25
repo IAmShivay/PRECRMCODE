@@ -249,7 +249,7 @@ function LeadDetailPage() {
       try {
         const token = getAuthToken();
         const headers: any = token ? { Authorization: `Bearer ${token}` } : {};
-        const res = await fetch(`${API_BASE_URL}/api/sources/${lead.workspace_id}`, { headers });
+        const res = await fetch(`${API_BASE_URL}/api/sources/${lead.workspace_id}?includeCounts=false`, { headers });
         const data = await res.json();
 
         if (!isActive) return;
@@ -492,14 +492,23 @@ function LeadDetailPage() {
 
       if (field.field_type === 'multiselect') {
         const selectedOptions = value ? value.split(',').map(s => s.trim()).filter(Boolean) : [];
-        for (const v of valuesForField) {
-          await deleteLeadCustomFieldValue(v.id);
-        }
-        for (const option of selectedOptions) {
+        const canonicalValue = selectedOptions.join(', ');
+        if (selectedOptions.length === 0) {
+          for (const v of valuesForField) {
+            await deleteLeadCustomFieldValue(v.id);
+          }
+        } else if (valuesForField.length > 0 && valuesForField[0]?.id) {
+          await updateLeadCustomFieldValue(valuesForField[0].id, { value: canonicalValue });
+          for (const extra of valuesForField.slice(1)) {
+            if (extra?.id) {
+              await deleteLeadCustomFieldValue(extra.id);
+            }
+          }
+        } else {
           await createLeadCustomFieldValue({
             lead_id: lead.id,
             field_id: field.id,
-            value: option,
+            value: canonicalValue,
           });
         }
       } else {

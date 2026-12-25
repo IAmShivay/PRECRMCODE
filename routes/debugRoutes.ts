@@ -3,6 +3,7 @@ import { webhookLogsApi, customFieldsApi, leadsApi } from '../services/api.js';
 import { authMiddleware } from '../middleware/auth.js';
 import { workspaceAuthMiddleware } from '../middleware/workspaceAuth.js';
 import { adminOnlyMiddleware } from '../middleware/adminOnly.js';
+import { isVerifiedSuperAdmin } from '../utils/authHelpers.js';
 import { ApiResponse, AuthenticatedRequest, AuthErrorResponse } from '../types/index.js';
 
 const router: Router = Router();
@@ -52,10 +53,18 @@ router.get(
   '/database',
   authMiddleware,
   async (
-    _req: AuthenticatedRequest,
+    req: AuthenticatedRequest,
     res: Response<DatabaseDebugResponse | AuthErrorResponse>
   ): Promise<void> => {
     try {
+      if (!(await isVerifiedSuperAdmin(req.user?.id))) {
+        res.status(403).json({
+          success: false,
+          status: 'error',
+          error: 'Super admin privileges required',
+        });
+        return;
+      }
       const response = await leadsApi.getLeads({ limit: 1 }) as ApiResponse<any[]>;
       const responseData: DatabaseDebugResponse = {
         status: 'ok',
@@ -64,9 +73,10 @@ router.get(
       };
       res.json(responseData);
     } catch (error: any) {
+      console.error('Error in GET /api/debug/database:', error);
       const errorResponse: DatabaseDebugResponse = {
         status: 'error',
-        error: error.message,
+        error: 'Database connectivity check failed',
         database: 'disconnected',
       };
       res.status(500).json(errorResponse);
@@ -96,7 +106,12 @@ router.get(
               status: 'success',
               workspace_id: workspaceId,
               logs_count: response.data?.length || 0,
-              logs: (response.data || []).map(log => ({ ...log, payload: '[redacted]', error: log.error ? '[redacted]' : null })),
+              logs: (response.data || []).map((log) => ({
+                ...log,
+                event_id: log.event_id ? '[redacted]' : null,
+                payload: '[redacted]',
+                error: log.error ? '[redacted]' : null,
+              })),
             }
           : {
               status: 'success',
@@ -106,9 +121,10 @@ router.get(
             };
       res.json(responseData);
     } catch (error: any) {
+      console.error('Error in GET /api/debug/webhook-logs:', error);
       const errorResponse: WebhookLogsDebugResponse = {
         status: 'error',
-        error: error.message,
+        error: 'Failed to load webhook logs',
         workspace_id: req.params.workspaceId,
         logs_count: 0,
         logs: [],
@@ -142,15 +158,16 @@ router.get(
           status: 'error',
           workspace_id: workspaceId,
           custom_fields_count: 0,
-          ...(response.message ? { error: response.message } : {}),
+          error: 'Failed to load custom fields',
         };
     res.json(responseData);
   } catch (error: any) {
+    console.error('Error in GET /api/debug/custom-fields:', error);
     const errorResponse: CustomFieldsDebugResponse = {
       status: 'error',
       workspace_id: req.params.workspaceId,
       custom_fields_count: 0,
-      ...(error.message ? { error: error.message } : {}),
+      error: 'Failed to load custom fields',
     };
     res.status(500).json(errorResponse);
   }

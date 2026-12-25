@@ -271,7 +271,7 @@ export default forwardRef<LeadsTableRef, LeadsTableProps>(function LeadsTable({ 
 
       try {
         const token = getAuthToken();
-        const response = await fetch(`${API_BASE_URL}/api/sources/${workspaceId}`, {
+        const response = await fetch(`${API_BASE_URL}/api/sources/${workspaceId}?includeCounts=false`, {
           headers: {
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
           },
@@ -1277,62 +1277,72 @@ export default forwardRef<LeadsTableRef, LeadsTableProps>(function LeadsTable({ 
       .filter((id) => Number.isFinite(id) && id > 0);
   }, [columnPrefs]);
 
-  const fetchLeadCustomFieldValues = useCallback(async (leadId: number) => {
-    const token = getAuthToken();
-    const response = await fetch(`${API_BASE_URL}/api/leads/${leadId}/custom-field-values`, {
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-    });
-    const data = await response.json();
-    if (!response.ok || data.status !== 'success' || !Array.isArray(data.data)) {
-      return [];
-    }
-    return data.data as LeadCustomFieldValue[];
-  }, []);
+  useEffect(() => {
+    setCustomFieldValuesByLeadId({});
+    loadingCustomFieldValuesRef.current.clear();
+  }, [workspaceId]);
 
   useEffect(() => {
-    if (visibleCustomFieldIds.length === 0) return;
+    if (visibleCustomFieldIds.length === 0 || !workspaceId) return;
     const missingLeadIds = sortedLeads
       .map((l) => l.id)
-      .filter((id) => customFieldValuesByLeadId[id] === undefined && !loadingCustomFieldValuesRef.current.has(id));
+      .filter((id) => customFieldValuesByLeadId[id] === undefined && !loadingCustomFieldValuesRef.current.has(id))
+      .slice(0, 150);
     if (missingLeadIds.length === 0) return;
 
     let cancelled = false;
-    const concurrency = 6;
-    let index = 0;
+    missingLeadIds.forEach((id) => loadingCustomFieldValuesRef.current.add(id));
 
-    const runNext = async (): Promise<void> => {
-      if (cancelled) return;
-      const leadId = missingLeadIds[index++];
-      if (!leadId) return;
-      loadingCustomFieldValuesRef.current.add(leadId);
+    const fetchBatch = async () => {
       try {
-        const values = await fetchLeadCustomFieldValues(leadId);
+        const token = getAuthToken();
+        const response = await fetch(
+          `${API_BASE_URL}/api/workspaces/${workspaceId}/custom-field-values?lead_ids=${missingLeadIds.join(',')}`,
+          {
+            headers: {
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+          }
+        );
+        const data = await response.json();
         if (cancelled) return;
-        const byFieldId: Record<number, string> = {};
-        for (const v of values) {
-          const fid = Number(v.field_id);
-          if (!Number.isFinite(fid)) continue;
-          byFieldId[fid] = String(v.value ?? '');
+
+        const batchUpdates: Record<number, Record<number, string>> = {};
+        for (const leadId of missingLeadIds) {
+          batchUpdates[leadId] = {};
         }
-        setCustomFieldValuesByLeadId((prev) => ({ ...prev, [leadId]: byFieldId }));
+
+        if (response.ok && data.status === 'success' && data.data && typeof data.data === 'object') {
+          for (const leadId of missingLeadIds) {
+            const values: LeadCustomFieldValue[] = Array.isArray(data.data[String(leadId)])
+              ? data.data[String(leadId)]
+              : [];
+            const byFieldId: Record<number, string> = {};
+            for (const v of values) {
+              const fid = Number(v.field_id);
+              if (!Number.isFinite(fid)) continue;
+              const val = String(v.value ?? '').trim();
+              if (!val) continue;
+              byFieldId[fid] = byFieldId[fid] ? `${byFieldId[fid]}, ${val}` : val;
+            }
+            batchUpdates[leadId] = byFieldId;
+          }
+        }
+
+        setCustomFieldValuesByLeadId((prev) => ({ ...prev, ...batchUpdates }));
+      } catch (err) {
+        console.error('Error batch-fetching custom field values:', err);
       } finally {
-        loadingCustomFieldValuesRef.current.delete(leadId);
-        if (index < missingLeadIds.length) {
-          void runNext();
-        }
+        missingLeadIds.forEach((id) => loadingCustomFieldValuesRef.current.delete(id));
       }
     };
 
-    for (let i = 0; i < Math.min(concurrency, missingLeadIds.length); i++) {
-      void runNext();
-    }
+    void fetchBatch();
 
     return () => {
       cancelled = true;
     };
-  }, [customFieldValuesByLeadId, fetchLeadCustomFieldValues, sortedLeads, visibleCustomFieldIds]);
+  }, [customFieldValuesByLeadId, sortedLeads, visibleCustomFieldIds, workspaceId]);
 
   const updateColumnWidth = useCallback((columnId: ColumnId, nextWidth: number) => {
     setColumnPrefs((prev) => prev.map((c) => (c.id === columnId ? { ...c, width: nextWidth } : c)));

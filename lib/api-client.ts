@@ -307,6 +307,18 @@ export async function getFacebookAuthUrl(action: 'login' | 'signup'): Promise<{ 
   return { authUrl: data.data.authUrl };
 }
 
+export async function exchangeOAuthCode(code: string): Promise<AuthResponse> {
+  const response = await fetch(`${API_BASE_URL}/api/auth/oauth/exchange`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ code }),
+  });
+
+  return handleResponse<AuthResponse>(response);
+}
+
 export async function refreshAuthToken(): Promise<AuthResponse> {
   const token = getAuthToken();
   if (!token) {
@@ -473,6 +485,7 @@ export async function getWorkspaceMembers(
 
 export interface InviteWorkspaceMemberRequest {
   email: string;
+  role?: string;
 }
 
 export interface InviteWorkspaceMemberResponse {
@@ -1186,13 +1199,14 @@ export async function verifyEmail(
   );
 }
 
-export async function getEmailVerifierBalance(): Promise<EmailVerifierBalance> {
+export async function getEmailVerifierBalance(workspaceId?: number): Promise<EmailVerifierBalance> {
   const token = getAuthToken();
   if (!token) {
     throw new ApiError('Missing auth token', 401);
   }
 
-  const response = await fetch(`${API_BASE_URL}/api/email-verify/balance`, {
+  const query = workspaceId ? `?workspace_id=${encodeURIComponent(String(workspaceId))}` : '';
+  const response = await fetch(`${API_BASE_URL}/api/email-verify/balance${query}`, {
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,

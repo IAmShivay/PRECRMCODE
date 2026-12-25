@@ -8,11 +8,15 @@ import {
   ArrowUpTrayIcon,
 } from '@heroicons/react/24/outline';
 import type { Deal, DealCustomField, DealFieldValues, DealDocument } from './types';
-import { dealFieldErrors } from '../lib/dealFields';
+import { activeDealFieldValues, dealFieldErrors } from '../lib/dealFields';
 import { saveDeal, uploadDealDocument } from '../lib/api-client';
 import { useToast } from '../contexts/ToastContext';
 
 const MAX_BYTES = 10 * 1024 * 1024;
+
+function normalizeDocKind(kind: unknown): string {
+  return String(kind || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+}
 
 function extensionOf(name: string): string {
   const match = /\.([a-z0-9]{1,10})$/i.exec(name.trim());
@@ -97,13 +101,13 @@ export default function DealStageRequirementsModal({
 
   const attachedDocKinds = React.useMemo(() => {
     return new Set(
-      attachedDocs.map((doc) => String(doc.kind || '').trim().toLowerCase())
+      attachedDocs.map((doc) => normalizeDocKind(doc.kind)).filter(Boolean)
     );
   }, [attachedDocs]);
 
   const missingDocKinds = React.useMemo(() => {
     return conversionRequiredDocs.filter(
-      (kind) => !attachedDocKinds.has(kind.toLowerCase())
+      (kind) => !attachedDocKinds.has(normalizeDocKind(kind))
     );
   }, [conversionRequiredDocs, attachedDocKinds]);
 
@@ -139,7 +143,7 @@ export default function DealStageRequirementsModal({
   }, [open, deal]);
 
   React.useEffect(() => {
-    if (missingDocKinds.length > 0 && !missingDocKinds.includes(selectedDocKind.toLowerCase())) {
+    if (missingDocKinds.length > 0 && !missingDocKinds.some((kind) => normalizeDocKind(kind) === normalizeDocKind(selectedDocKind))) {
       setSelectedDocKind(missingDocKinds[0] || '');
     }
   }, [missingDocKinds, selectedDocKind]);
@@ -208,13 +212,10 @@ export default function DealStageRequirementsModal({
 
     setSubmitting(true);
     try {
-      const mergedFields: DealFieldValues = {
-        ...(deal.custom_fields ?? {}),
-        ...fieldValues,
-      };
+      const activeFields = activeDealFieldValues(fields, fieldValues);
       const patchPayload: Record<string, any> = {
         stage: targetStage.slug,
-        custom_fields: mergedFields,
+        custom_fields: activeFields,
       };
       for (const field of fields) {
         const val = fieldValues[field.id];
@@ -426,7 +427,7 @@ export default function DealStageRequirementsModal({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {conversionRequiredDocs.map((kind) => {
-                  const isAttached = attachedDocKinds.has(kind.toLowerCase());
+                  const isAttached = attachedDocKinds.has(normalizeDocKind(kind));
                   return (
                     <div
                       key={kind}

@@ -59,6 +59,7 @@ export default function LeadsPage() {
   const [columnMapping, setColumnMapping] = React.useState<Record<string, number | null>>({});
   const [importMode, setImportMode] = React.useState<'create' | 'upsert_email'>('create');
   const [verifyEmails, setVerifyEmails] = React.useState(false);
+  const [sendNotifications, setSendNotifications] = React.useState(false);
   const [importState, setImportState] = React.useState<ImportState>(() => createInitialImportState());
 
   useEffect(() => {
@@ -149,6 +150,7 @@ export default function LeadsPage() {
     setColumnMapping({});
     setImportMode('create');
     setVerifyEmails(false);
+    setSendNotifications(false);
     setImportState(createInitialImportState());
   }, []);
 
@@ -465,51 +467,58 @@ export default function LeadsPage() {
     let updated = 0;
     let failed = 0;
 
-    for (let start = 0; start < rows.length; start += batchSize) {
-      const batch = rows.slice(start, start + batchSize);
-      const res = await fetch(`${API_BASE_URL}/api/leads/bulk-import`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          workspace_id: currentWorkspace.id,
-          rows: batch,
-          mode: importMode,
-          verify_emails: verifyEmails,
-          concurrency: 2,
-        }),
-      });
+    try {
+      for (let start = 0; start < rows.length; start += batchSize) {
+        const batch = rows.slice(start, start + batchSize);
+        const res = await fetch(`${API_BASE_URL}/api/leads/bulk-import`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            workspace_id: currentWorkspace.id,
+            rows: batch,
+            mode: importMode,
+            verify_emails: verifyEmails,
+            send_notifications: sendNotifications,
+            concurrency: 2,
+          }),
+        });
 
-      const payload = await res.json();
-      if (!res.ok || payload.status !== 'success' || !payload.data) {
-        throw new Error(payload.message || payload.error || 'Bulk import request failed');
-      }
-
-      created += Number(payload.data.created || 0);
-      updated += Number(payload.data.updated || 0);
-      failed += Number(payload.data.failed || 0);
-
-      const resultRows: BulkImportResultRow[] = Array.isArray(payload.data.results) ? payload.data.results : [];
-      for (const r of resultRows) {
-        const absoluteRowNumber = start + r.row_index + 2;
-        if (r.action === 'failed' && r.error) {
-          allFailures.push({ rowNumber: absoluteRowNumber, error: r.error });
+        const payload = await res.json();
+        if (!res.ok || payload.status !== 'success' || !payload.data) {
+          throw new Error(payload.message || payload.error || 'Bulk import request failed');
         }
-        if (Array.isArray(r.warnings)) {
-          for (const w of r.warnings) {
-            allWarnings.push({ rowNumber: absoluteRowNumber, warning: w });
+
+        created += Number(payload.data.created || 0);
+        updated += Number(payload.data.updated || 0);
+        failed += Number(payload.data.failed || 0);
+
+        const resultRows: BulkImportResultRow[] = Array.isArray(payload.data.results) ? payload.data.results : [];
+        for (const r of resultRows) {
+          const absoluteRowNumber = start + r.row_index + 2;
+          if (r.action === 'failed' && r.error) {
+            allFailures.push({ rowNumber: absoluteRowNumber, error: r.error });
+          }
+          if (Array.isArray(r.warnings)) {
+            for (const w of r.warnings) {
+              allWarnings.push({ rowNumber: absoluteRowNumber, warning: w });
+            }
           }
         }
-      }
 
-      setImportState({
-        progress: { done: Math.min(total, start + batch.length), total },
-        summary: { created, updated, failed },
-        failures: allFailures.slice(0, 200),
-        warnings: allWarnings.slice(0, 200),
-      });
+        setImportState({
+          progress: { done: Math.min(total, start + batch.length), total },
+          summary: { created, updated, failed },
+          failures: allFailures.slice(0, 200),
+          warnings: allWarnings.slice(0, 200),
+        });
+      }
+    } catch (error) {
+      addToast('error', (error as Error).message || 'Bulk import failed. Please try again.');
+      setImportStep('review');
+      return;
     }
 
     tableRef.current?.refresh();
@@ -771,8 +780,16 @@ export default function LeadsPage() {
                           />
                           Verify emails during import
                         </label>
+                        <label className="flex items-center gap-2 text-sm text-gray-700 mt-3">
+                          <input
+                            type="checkbox"
+                            checked={sendNotifications}
+                            onChange={(e) => setSendNotifications(e.target.checked)}
+                          />
+                          Send auto-reply emails &amp; WhatsApp
+                        </label>
                         <p className="text-xs text-gray-500 mt-2">
-                          This may consume verification credits and slows down imports.
+                          Off by default so historical imports do not message existing contacts.
                         </p>
                       </div>
 

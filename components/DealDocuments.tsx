@@ -1,10 +1,14 @@
 import React from 'react';
 import { PaperClipIcon, ArrowDownTrayIcon, XMarkIcon, ArrowUpTrayIcon } from '@heroicons/react/24/outline';
-import { deleteDealDocument, listDealDocuments, uploadDealDocument, dealDocumentDownloadUrl } from '../lib/api-client';
+import { deleteDealDocument, uploadDealDocument, dealDocumentDownloadUrl } from '../lib/api-client';
 import { getAuthToken } from '../lib/storage';
 import type { DealDocument } from '../components/types';
 
 const MAX_BYTES = 10 * 1024 * 1024;
+
+function normalizeDocKind(kind: unknown): string {
+  return String(kind || '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+}
 
 function formatSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '—';
@@ -66,22 +70,14 @@ export default function DealDocuments({
   const [dragActive, setDragActive] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement | null>(null);
 
+  const initialDocsKey = initialDocuments.map((doc) => doc.id).join('|');
   React.useEffect(() => {
     setDocuments(initialDocuments);
-  }, [dealId, initialDocuments]);
-
-  const refresh = async () => {
-    try {
-      const next = await listDealDocuments(dealId);
-      setDocuments(next);
-      onChanged(next);
-    } catch {
-      // Keep the current list when a background refresh fails.
-    }
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dealId, initialDocsKey]);
 
   const missingKinds = requiredDocuments.filter(
-    (required) => !documents.some((doc) => String(doc.kind || '').toLowerCase() === required.toLowerCase())
+    (required) => !documents.some((doc) => normalizeDocKind(doc.kind) === normalizeDocKind(required))
   );
 
   const upload = async (file: File) => {

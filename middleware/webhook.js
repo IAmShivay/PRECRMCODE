@@ -86,13 +86,46 @@ async function getCustomSourceRegistryEntry(workspaceId, sourceId) {
     workspace_id: workspaceId,
     status: 'source_registry',
     event_id: sourceId,
+    cache: 'no-store',
   });
 
-  if (response.status === 'success' && Array.isArray(response.data) && response.data.length > 0) {
+  if (response?.status !== 'success') {
+    throw new Error('Failed to load webhook source configuration');
+  }
+
+  if (Array.isArray(response.data) && response.data.length > 0) {
     return response.data[0];
   }
 
   return null;
+}
+
+async function getWorkspaceSourceRegistryEntries(workspaceId) {
+  const response = await webhookLogsApi.getWebhookLogs({
+    workspace_id: workspaceId,
+    status: 'source_registry',
+    limit: 200,
+    cache: 'no-store',
+  });
+
+  if (response?.status !== 'success') {
+    throw new Error('Failed to load workspace webhook sources');
+  }
+
+  return Array.isArray(response.data) ? response.data : [];
+}
+
+function isSourceActive(entry) {
+  if (!entry?.payload) return true;
+  try {
+    const payload = typeof entry.payload === 'string' ? JSON.parse(entry.payload) : entry.payload;
+    if (payload?.config?.isActive === false || payload?.isActive === false) {
+      return false;
+    }
+    return true;
+  } catch {
+    return true;
+  }
 }
 
 function readWebhookSecret(entry) {
@@ -214,43 +247,143 @@ export async function webhookMiddleware(req, res, next) {
     });
   }
 
-  // Normalize source for use throughout the function
+  // Guard missing/invalid JSON bodies before accessing req.body fields
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return res.status(400).json({
+      status: 'failed',
+      error: 'Invalid or missing JSON request body',
+    });
+  }
+
+  // Normalize source & enforce source active status + webhook token auth (fail closed)
   let normalizedSource = 'MANUAL';
   let sourceRegistryId = null;
   let mappedByRegistry = null;
   let sourceWebhookSecret = null;
+  let fallbackActiveSecrets = [];
 
-  try {
-    const registry = new SourceRegistry(workspaceId);
-    const incomingSource = req.body.source || req.body.source_old || sourceSlug || sourceId || 'webhook';
+  const incomingSource = req.body.source || req.body.source_old || sourceSlug || sourceId || 'webhook';
 
-    if (sourceId && /^src_/i.test(sourceId)) {
-      const entry = await getCustomSourceRegistryEntry(workspaceId, sourceId);
-      if (entry?.source) {
-        mappedByRegistry = { displayName: entry.source };
-        normalizedSource = normalizeSourceString(entry.source);
-        sourceRegistryId = sourceId;
-        sourceWebhookSecret = readWebhookSecret(entry);
-      } else {
-        normalizedSource = normalizeSourceString(incomingSource);
-        sourceRegistryId = sourceId;
-      }
-    } else {
-      normalizedSource = normalizeSourceString(incomingSource);
-      sourceRegistryId = await registry.getSourceId(normalizedSource);
+  if (sourceId && /^src_/i.test(sourceId)) {
+    let entry = null;
+    try {
+      entry = await getCustomSourceRegistryEntry(workspaceId, sourceId);
+    } catch (sourceError) {
+      console.error('[Webhook] Failed to verify source registry entry:', sourceError);
+      return res.status(503).json({
+        status: 'failed',
+        error: 'Unable to verify webhook source configuration',
+      });
     }
 
-    debugLog(`[Source Normalization] Mapped "${incomingSource}" to "${normalizedSource}" (sourceId: ${sourceRegistryId})`);
-  } catch (sourceError) {
-    console.error('[Source Normalization] Warning: Could not normalize source:', sourceError);
+    if (!entry) {
+      return res.status(404).json({
+        status: 'failed',
+        error: 'Webhook source not found',
+      });
+    }
+
+    if (!isSourceActive(entry)) {
+      return res.status(403).json({
+        status: 'failed',
+        error: 'This webhook source is disabled',
+      });
+    }
+
+    mappedByRegistry = { displayName: entry.source };
+    normalizedSource = normalizeSourceString(entry.source || incomingSource);
+    sourceRegistryId = sourceId;
+    sourceWebhookSecret = readWebhookSecret(entry);
+  } else {
+    let workspaceEntries = [];
+    try {
+      workspaceEntries = await getWorkspaceSourceRegistryEntries(workspaceId);
+    } catch (sourceError) {
+      console.error('[Webhook] Failed to verify workspace sources:', sourceError);
+      return res.status(503).json({
+        status: 'failed',
+        error: 'Unable to verify webhook source configuration',
+      });
+    }
+
+    const toSourceKey = (value) => String(value || '').trim().toLowerCase();
+    const toSourceSlug = (value) =>
+      String(value || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '');
+    const readDisplayName = (entry) => {
+      if (!entry?.payload) return '';
+      try {
+        const parsed = typeof entry.payload === 'string' ? JSON.parse(entry.payload) : entry.payload;
+        return toSourceKey(parsed?.displayName || '');
+      } catch {
+        return '';
+      }
+    };
+
+    const incomingKey = toSourceKey(incomingSource);
+    const incomingSlug = toSourceSlug(incomingSource);
+    const incomingNormalized = normalizeSourceString(incomingSource).toLowerCase();
+    const matchedEntry =
+      workspaceEntries.find((entry) => Boolean(sourceId && String(entry.event_id || '') === String(sourceId))) ||
+      workspaceEntries.find((entry) => {
+        const entryKey = toSourceKey(entry.source);
+        const entrySlug = toSourceSlug(entry.source);
+        const entryDisplayName = readDisplayName(entry);
+        return Boolean(
+          (incomingKey && (entryKey === incomingKey || (entryDisplayName && entryDisplayName === incomingKey))) ||
+          (incomingSlug && entrySlug && entrySlug === incomingSlug)
+        );
+      }) ||
+      (incomingNormalized && incomingNormalized !== 'other' && incomingNormalized !== 'webhook'
+        ? workspaceEntries.find((entry) => normalizeSourceString(entry.source || '').toLowerCase() === incomingNormalized)
+        : undefined);
+
+    if (matchedEntry) {
+      if (!isSourceActive(matchedEntry)) {
+        return res.status(403).json({
+          status: 'failed',
+          error: 'This webhook source is disabled',
+        });
+      }
+      mappedByRegistry = { displayName: matchedEntry.source };
+      normalizedSource = normalizeSourceString(matchedEntry.source || incomingSource);
+      sourceRegistryId = matchedEntry.event_id || sourceId;
+      sourceWebhookSecret = readWebhookSecret(matchedEntry);
+    } else {
+      try {
+        const registry = new SourceRegistry(workspaceId);
+        normalizedSource = normalizeSourceString(incomingSource);
+        sourceRegistryId = await registry.getSourceId(normalizedSource);
+      } catch (sourceError) {
+        console.error('[Source Normalization] Warning: Could not normalize source:', sourceError);
+        normalizedSource = normalizeSourceString(incomingSource);
+      }
+      fallbackActiveSecrets = workspaceEntries
+        .filter((entry) => isSourceActive(entry))
+        .map((entry) => readWebhookSecret(entry))
+        .filter(Boolean);
+    }
   }
 
+  debugLog(`[Source Normalization] Mapped "${incomingSource}" to "${normalizedSource}" (sourceId: ${sourceRegistryId})`);
+
+  const providedToken = String(req.query?.token || req.headers?.['x-webhook-token'] || '').trim();
   if (sourceWebhookSecret) {
-    const providedToken = String(req.query?.token || req.headers?.['x-webhook-token'] || '').trim();
     if (!secretsMatch(providedToken, sourceWebhookSecret)) {
       return res.status(401).json({
         status: 'failed',
         error: 'Invalid or missing webhook token',
+      });
+    }
+  } else if (fallbackActiveSecrets.length > 0) {
+    const matchesAny = fallbackActiveSecrets.some((secret) => secretsMatch(providedToken, secret));
+    if (!matchesAny) {
+      return res.status(401).json({
+        status: 'failed',
+        error: 'Webhook token required: use a configured source webhook URL with its access token',
       });
     }
   }

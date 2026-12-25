@@ -1,5 +1,6 @@
 import { dealsApi } from './api.js';
-import { canViewDeal, type WorkspaceAccess } from '../types/permissions.js';
+import { ROLE_VIEWER } from '../types/constants.js';
+import { canViewDeal, isElevatedRole, type WorkspaceAccess } from '../types/permissions.js';
 
 export function isConversationActivity(type: string): boolean {
   return /^(email|whatsapp|call|instagram|message|communication)(_|$)/i.test(type);
@@ -27,10 +28,12 @@ export async function visibleActivityDeals(access: WorkspaceAccess): Promise<Set
 }
 
 export async function canChangeActivity(access: WorkspaceAccess, activity: { type: string; metadata?: unknown }): Promise<boolean> {
-  if (access.role === 'admin') return true;
+  if (!access.hasAccess) return false;
+  if (isElevatedRole(access.role)) return true;
+  if (access.role === ROLE_VIEWER) return false;
   if (isConversationActivity(activity.type)) return access.permissions.conversations === 'reply';
   if (activity.type.startsWith('deal')) {
     return access.permissions.deals === 'edit' && (await visibleActivityDeals(access)).has(activityDealId(activity));
   }
-  return true;
+  return access.permissions.deals !== 'none' || access.permissions.conversations !== 'none';
 }

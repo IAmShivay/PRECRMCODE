@@ -153,7 +153,7 @@ const BACKGROUND_WORKERS_ENABLED =
 const HTTP_SERVER_ENABLED = PROCESS_ROLE !== 'worker';
 const WORKER_INSTANCE_ID = `${process.env.WORKER_INSTANCE_ID || process.env.HOSTNAME || 'local'}-${process.pid}-${crypto.randomUUID()}`;
 
-app.set('trust proxy', true);
+app.set('trust proxy', readBoundedNumberEnv(process.env.TRUST_PROXY_HOPS, 1, 0, 10));
 if (allowedOrigins.length === 0) {
   console.warn('[Server] CORS_ALLOWED_ORIGINS is empty - allowing all origins. Set CORS_ALLOWED_ORIGINS in production.');
 }
@@ -192,14 +192,24 @@ app.use((req, _res, next) => {
   }
   return appCors(req, _res, next);
 });
-app.use(
-  express.json({
-    limit: '1mb',
-    verify: (req: any, _res, buf) => {
-      req.rawBody = buf;
-    },
-  })
-);
+const defaultJsonParser = express.json({
+  limit: '1mb',
+  verify: (req: any, _res, buf) => {
+    req.rawBody = buf;
+  },
+});
+const dealDocumentJsonParser = express.json({
+  limit: '16mb',
+  verify: (req: any, _res, buf) => {
+    req.rawBody = buf;
+  },
+});
+app.use((req, res, next) => {
+  if (req.method === 'POST' && /^\/api\/deals\/\d+\/documents\/?$/.test(req.path)) {
+    return dealDocumentJsonParser(req, res, next);
+  }
+  return defaultJsonParser(req, res, next);
+});
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
 // Serve static files from dist directory (production build)
@@ -303,7 +313,12 @@ app.use('/api/tasks', tasksRouter);
 app.use('/api/bots', botsRoutes);
 
 // ============ DEBUG ROUTES ============
-app.use('/api/debug', debugRoutes);
+if (
+  process.env.NODE_ENV !== 'production' ||
+  String(process.env.ENABLE_DEBUG_ROUTES || '').toLowerCase() === 'true'
+) {
+  app.use('/api/debug', debugRoutes);
+}
 
 // SPA fallback: serve index.html for all non-API routes
 // This must be after all API routes

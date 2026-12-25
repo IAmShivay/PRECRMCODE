@@ -96,17 +96,13 @@ export function canEditDeal(access: WorkspaceAccess, ownerId: unknown, pipelineS
   return !Number.isNaN(parsedOwnerId) && parsedOwnerId !== 0 && parsedOwnerId === access.user_id;
 }
 
-export function canDeleteDeal(access: WorkspaceAccess, ownerId: unknown, pipelineSlug?: string): boolean {
+export function canDeleteDeal(access: WorkspaceAccess, _ownerId?: unknown, pipelineSlug?: string): boolean {
   if (!hasPipelineAccess(access, pipelineSlug)) return false;
-  if (isElevatedRole(access.role)) return true;
-  if (access.permissions.deals !== DEALS_PERM_EDIT) return false;
-  if (access.permissions.deals_scope === DEALS_SCOPE_ALL) return true;
-  
-  const parsedOwnerId = Number(ownerId);
-  return !Number.isNaN(parsedOwnerId) && parsedOwnerId !== 0 && parsedOwnerId === access.user_id;
+  return isElevatedRole(access.role);
 }
 
 export function canViewLead(access: WorkspaceAccess, assigneeId: unknown): boolean {
+  if (!access.hasAccess) return false;
   if (isElevatedRole(access.role)) return true;
   if (access.permissions.deals === DEALS_PERM_NONE) return false;
   if (access.permissions.deals_scope === DEALS_SCOPE_ALL) return true;
@@ -116,6 +112,7 @@ export function canViewLead(access: WorkspaceAccess, assigneeId: unknown): boole
 }
 
 export function canEditLead(access: WorkspaceAccess, assigneeId: unknown): boolean {
+  if (!access.hasAccess) return false;
   if (isElevatedRole(access.role)) return true;
   if (access.permissions.deals !== DEALS_PERM_EDIT) return false;
   if (access.permissions.deals_scope === DEALS_SCOPE_ALL) return true;

@@ -147,7 +147,6 @@ function normalizeLeadForResponse(lead: Lead): Lead {
 
 
 const ALLOWED_LEAD_UPDATE_FIELDS = new Set<string>([
-  'workspace_id',
   'status_id',
   'name',
   'email',
@@ -370,11 +369,16 @@ async function upsertCustomFieldValuesForLead(options: {
   const errors: string[] = [];
   let saved = 0;
 
-  let existingByFieldId = new Map<number, CustomFieldValue>();
+  let existingByFieldId = new Map<number, CustomFieldValue[]>();
   try {
     const existingResponse = await customFieldValuesApi.getCustomFieldValues(leadId) as ApiResponse<CustomFieldValue[]>;
     if (existingResponse.status === 'success' && Array.isArray(existingResponse.data)) {
-      existingByFieldId = new Map(existingResponse.data.map((v) => [v.field_id, v]));
+      for (const v of existingResponse.data) {
+        const fid = Number(v.field_id);
+        const list = existingByFieldId.get(fid) || [];
+        list.push(v);
+        existingByFieldId.set(fid, list);
+      }
     }
   } catch (error) {
     errors.push((error as Error).message || 'Failed to load existing custom field values');
@@ -382,9 +386,16 @@ async function upsertCustomFieldValuesForLead(options: {
 
   for (const field of extractedValues) {
     try {
-      const existing = existingByFieldId.get(field.field_id);
-      if (existing?.id) {
-        await customFieldValuesApi.updateCustomFieldValue(existing.id, { value: field.value });
+      const existingRows = existingByFieldId.get(field.field_id) || [];
+      const primary = existingRows[0];
+      if (primary?.id) {
+        await customFieldValuesApi.updateCustomFieldValue(primary.id, { value: field.value });
+        // Collapse legacy duplicate rows for the same field_id into one canonical row
+        for (const extra of existingRows.slice(1)) {
+          if (extra?.id) {
+            await customFieldValuesApi.deleteCustomFieldValue(extra.id).catch(() => {});
+          }
+        }
       } else {
         await customFieldValuesApi.createCustomFieldValue({
           lead_id: leadId,
@@ -768,6 +779,8 @@ router.post('/bulk-import', authMiddleware, validate(bulkImportSchema), async (r
       return;
     }
 
+    const sendNotifications = Boolean((req.body as any)?.send_notifications);
+
     let defaultStatusId: number | null = null;
     try {
       defaultStatusId = await getDefaultStatusIdForWorkspace(workspaceId);
@@ -859,7 +872,10 @@ router.post('/bulk-import', authMiddleware, validate(bulkImportSchema), async (r
 
         if (shouldUpsert && email) {
           const searchResponse = await leadsApi.searchLeads({ workspace_id: workspaceId, email }) as ApiResponse<Lead[]>;
-          const existing = searchResponse.status === 'success' && Array.isArray(searchResponse.data) ? searchResponse.data[0] : null;
+          const existing =
+            searchResponse.status === 'success' && Array.isArray(searchResponse.data)
+              ? searchResponse.data.find((candidate) => !isLeadSoftDeleted(candidate)) ?? null
+              : null;
           if (existing?.id) {
             if (!canEditLead(access, toNullableUserId((existing as any)?.user_id))) {
               return {
@@ -942,8 +958,27 @@ router.post('/bulk-import', authMiddleware, validate(bulkImportSchema), async (r
         }
 
         if (action === 'created' && leadId) {
-          try {
-            await enqueueLeadAutoReplyEmailJob({
+          emitAutomationEvent({ workspaceId: Number(workspaceId), type: 'lead_created', leadId: Number(leadId) });
+
+          if (sendNotifications) {
+            try {
+              await enqueueLeadAutoReplyEmailJob({
+                workspaceId,
+                leadId,
+                leadName: name || undefined,
+                leadEmail: email || undefined,
+                leadPhone: phone || undefined,
+                leadSource: normalizedSource,
+                leadSourceRef: sourceRef,
+              });
+            } catch (queueError) {
+              console.error(
+                `[Leads Route] Failed to enqueue lead auto-reply for imported lead ${leadId}:`,
+                (queueError as Error).message || queueError
+              );
+            }
+
+            void sendLeadNotificationForNewLead({
               workspaceId,
               leadId,
               leadName: name || undefined,
@@ -951,55 +986,40 @@ router.post('/bulk-import', authMiddleware, validate(bulkImportSchema), async (r
               leadPhone: phone || undefined,
               leadSource: normalizedSource,
               leadSourceRef: sourceRef,
+            }).then((notificationResult) => {
+              if (!notificationResult.sent && notificationResult.reason) {
+                console.warn(
+                  `[Leads Route] Lead notification email not sent for imported lead ${leadId}. Reason: ${notificationResult.reason}`
+                );
+              }
+            }).catch((notificationError) => {
+              console.error(
+                `[Leads Route] Failed to send lead notification for imported lead ${leadId}:`,
+                (notificationError as Error).message || notificationError
+              );
             });
-          } catch (queueError) {
-            console.error(
-              `[Leads Route] Failed to enqueue lead auto-reply for imported lead ${leadId}:`,
-              (queueError as Error).message || queueError
-            );
+
+            void enqueueWhatsAppMessage({
+              workspaceId,
+              leadId,
+              triggerKind: 'new_lead',
+              leadName: name || undefined,
+              leadPhone: phone || undefined,
+              leadEmail: email || undefined,
+              leadSource: normalizedSource,
+            }).then((waResult) => {
+              if (!waResult.queued && waResult.reason) {
+                console.warn(
+                  `[Leads Route] WhatsApp NOT queued for imported lead ${leadId}. Reason: ${waResult.reason}`
+                );
+              }
+            }).catch((waError) => {
+              console.error(
+                `[Leads Route] Failed to enqueue WhatsApp for imported lead ${leadId}:`,
+                (waError as Error).message || waError
+              );
+            });
           }
-
-          void sendLeadNotificationForNewLead({
-            workspaceId,
-            leadId,
-            leadName: name || undefined,
-            leadEmail: email || undefined,
-            leadPhone: phone || undefined,
-            leadSource: normalizedSource,
-            leadSourceRef: sourceRef,
-          }).then((notificationResult) => {
-            if (!notificationResult.sent && notificationResult.reason) {
-              console.warn(
-                `[Leads Route] Lead notification email not sent for imported lead ${leadId}. Reason: ${notificationResult.reason}`
-              );
-            }
-          }).catch((notificationError) => {
-            console.error(
-              `[Leads Route] Failed to send lead notification for imported lead ${leadId}:`,
-              (notificationError as Error).message || notificationError
-            );
-          });
-
-          void enqueueWhatsAppMessage({
-            workspaceId,
-            leadId,
-            triggerKind: 'new_lead',
-            leadName: name || undefined,
-            leadPhone: phone || undefined,
-            leadEmail: email || undefined,
-            leadSource: normalizedSource,
-          }).then((waResult) => {
-            if (!waResult.queued && waResult.reason) {
-              console.warn(
-                `[Leads Route] WhatsApp NOT queued for imported lead ${leadId}. Reason: ${waResult.reason}`
-              );
-            }
-          }).catch((waError) => {
-            console.error(
-              `[Leads Route] Failed to enqueue WhatsApp for imported lead ${leadId}:`,
-              (waError as Error).message || waError
-            );
-          });
         }
 
         return {
@@ -1436,11 +1456,20 @@ router.put('/:id', authMiddleware, validate(updateLeadSchema), async (req: Authe
       return;
     }
     
-    const actorUserIdRaw: unknown =
-      updateData.updated_by_user_id ??
-      updateData.user_id ??
-      req.user?.id;
-    const userIdForActivity: number = Number(actorUserIdRaw || 1);
+    if (
+      updateData.workspace_id !== undefined &&
+      Number(updateData.workspace_id) !== Number(oldLead!.workspace_id)
+    ) {
+      res.status(403).json({
+        status: 'error',
+        error: 'Cannot move a lead to another workspace',
+      });
+      return;
+    }
+    delete updateData.workspace_id;
+
+    // Never trust client-supplied actor IDs for activity logs or notifications.
+    const userIdForActivity: number = Number(req.user?.id || 0);
     delete updateData.updated_by_user_id;
     delete updateData.user_id;
 
@@ -1843,7 +1872,7 @@ router.delete('/:id', authMiddleware, async (req: AuthenticatedRequest<{ id: str
     
     const response = await leadsApi.updateLead(Number(id), updatePayload) as ApiResponse<any>;
     
-    if (response.status === 'success' || response.status === 'failed') {
+    if (response.status === 'success') {
       invalidateLeadCountCache(workspaceId);
       res.json({
         status: 'success',
@@ -1851,7 +1880,10 @@ router.delete('/:id', authMiddleware, async (req: AuthenticatedRequest<{ id: str
       });
     } else {
       console.error('[Delete Lead] Failed to update lead:', response);
-      res.status(500).json(response);
+      res.status(500).json({
+        status: 'error',
+        message: response.message || response.error || 'Failed to delete lead',
+      });
     }
   } catch (error) {
     const status = (error as any)?.status;

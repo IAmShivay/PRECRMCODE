@@ -161,8 +161,8 @@ export default function WorkspaceMembersManager({ workspaceId }: WorkspaceMember
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!resetModal || !newPassword.trim()) return;
-    if (newPassword.trim().length < 6) {
-      setError('Password must be at least 6 characters');
+    if (newPassword.trim().length < 8) {
+      setError('Password must be at least 8 characters');
       return;
     }
     setResetting(true);
@@ -343,7 +343,7 @@ export default function WorkspaceMembersManager({ workspaceId }: WorkspaceMember
           })}
           {pendingInvites.map((invite) => (
             <div
-              key={invite.token || invite.id}
+              key={invite.id || invite.email}
               className="grid grid-cols-12 items-center px-6 py-4 text-sm bg-white border-b border-gray-100 last:border-b-0"
             >
               <div className="col-span-5 font-medium text-gray-500 italic">

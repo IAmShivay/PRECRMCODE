@@ -55,10 +55,32 @@ router.get('/:workspaceId/options', authMiddleware, workspaceAuthMiddleware, asy
   }
 });
 
+function sanitizeSourceForNonAdmin(source: any): any {
+  let sanitizedPayload: any = {};
+  if (source?.payload) {
+    try {
+      const parsed = typeof source.payload === 'string' ? JSON.parse(source.payload) : source.payload;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const hasWebhookSecret = Boolean(String(parsed.webhookSecret || '').trim());
+        const { webhookSecret: _ws, apiCredentials: _ac, secret: _s, token: _t, ...safe } = parsed;
+        sanitizedPayload = { ...safe, hasWebhookSecret };
+      }
+    } catch {
+      sanitizedPayload = {};
+    }
+  }
+  return {
+    ...source,
+    payload: JSON.stringify(sanitizedPayload),
+  };
+}
+
 router.get('/:workspaceId', authMiddleware, workspaceAuthMiddleware, async (req: AuthenticatedRequest<{ workspaceId: string }>, res: Response<ApiDataResponse<Source[]>>): Promise<void> => {
   try {
     const { workspaceId } = req.params;
     const workspaceIdNum = Number(workspaceId);
+    const includeCounts = String(req.query?.includeCounts ?? 'true').toLowerCase() !== 'false';
+    const isAdmin = req.userRole === 'admin';
     
     // Fetch sources
     const response = await webhookLogsApi.getWebhookLogs({
@@ -68,6 +90,15 @@ router.get('/:workspaceId', authMiddleware, workspaceAuthMiddleware, async (req:
     
     if (response.status !== 'success' || !response.data) {
       res.json(response);
+      return;
+    }
+
+    if (!includeCounts) {
+      const rows = isAdmin ? response.data : response.data.map(sanitizeSourceForNonAdmin);
+      res.json({
+        ...response,
+        data: rows,
+      });
       return;
     }
     
@@ -112,7 +143,7 @@ router.get('/:workspaceId', authMiddleware, workspaceAuthMiddleware, async (req:
       // Continue without lead counts if there's an error
     }
     
-    // Add lead counts to each source
+    // Add lead counts to each source (strip secrets for non-admins)
     const sourcesWithCounts = response.data.map((source: any) => {
       const sourceId = source.event_id;
       const sourceName = String(source.source || '').trim().toLowerCase();
@@ -123,9 +154,11 @@ router.get('/:workspaceId', authMiddleware, workspaceAuthMiddleware, async (req:
       if (leadCountsBySourceName.has(sourceName)) {
         leadCount += (leadCountsBySourceName.get(sourceName) || 0);
       }
+
+      const safeSource = isAdmin ? source : sanitizeSourceForNonAdmin(source);
       
       return {
-        ...source,
+        ...safeSource,
         leadCount
       };
     });
@@ -344,9 +377,30 @@ router.put('/:workspaceId/:sourceId', authMiddleware, workspaceAuthMiddleware, a
     let updatedPayload = existingPayload;
     
     if (isActive !== undefined || payload !== undefined) {
+      let parsedIncoming: Record<string, any> = {};
+      if (payload !== undefined) {
+        if (typeof payload === 'string') {
+          try {
+            const parsed = JSON.parse(payload);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              res.status(400).json({ status: 'error', message: 'Payload must be a JSON object' });
+              return;
+            }
+            parsedIncoming = parsed;
+          } catch {
+            res.status(400).json({ status: 'error', message: 'Invalid JSON in payload' });
+            return;
+          }
+        } else if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+          parsedIncoming = payload;
+        } else {
+          res.status(400).json({ status: 'error', message: 'Payload must be a JSON object' });
+          return;
+        }
+      }
       updatedPayload = {
         ...existingPayload,
-        ...((payload) ? { ...JSON.parse(payload) } : {}),
+        ...parsedIncoming,
         config: {
           ...existingPayload.config,
           ...(isActive !== undefined ? { isActive } : {}),

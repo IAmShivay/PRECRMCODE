@@ -7,6 +7,13 @@ export type LeadAccessResult =
   | { status: 'ok'; lead: Lead; workspaceAccess: WorkspaceAccess }
   | { status: 'not_found' | 'forbidden' };
 
+export function getLeadAssigneeId(lead: Lead): number | null {
+  const raw = (lead as any)?.user_id;
+  if (raw === null || raw === undefined || raw === '') return null;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
 export async function getLeadAccess(userId: number, leadId: number): Promise<LeadAccessResult> {
   if (!Number.isSafeInteger(userId) || userId <= 0 || !Number.isSafeInteger(leadId) || leadId <= 0) {
     return { status: 'not_found' };

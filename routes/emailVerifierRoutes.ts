@@ -1,6 +1,10 @@
 import { Router, Response } from 'express';
 import { verifyEmail, getBalance, isEmailValid } from '../services/emailVerifier.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { emailVerifyRateLimiter } from '../middleware/rateLimiter.js';
+import { validate, emailVerifySchema } from '../utils/validation.js';
+import { isVerifiedSuperAdmin } from '../utils/authHelpers.js';
+import { verifyWorkspaceAdmin } from '../utils/workspaceHelpers.js';
 import {
   ApiResponse,
   AuthenticatedRequest,
@@ -28,27 +32,11 @@ function toApiEmailValidFlag(result: any, mode: 'quick' | 'power'): boolean {
 router.post(
   '/',
   authMiddleware,
+  emailVerifyRateLimiter,
+  validate(emailVerifySchema),
   async (req: AuthenticatedRequest<{}, {}, { email: string; mode?: 'quick' | 'power' | 'auto' }>, res: Response<ApiResponse<any>>): Promise<void> => {
     try {
       const { email, mode = 'auto' } = req.body;
-
-      if (!email) {
-        res.status(400).json({
-          status: 'error',
-          message: 'email is required',
-        });
-        return;
-      }
-
-      // Validate email format before API call
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!emailRegex.test(email)) {
-        res.status(400).json({
-          status: 'error',
-          message: 'Invalid email format',
-        });
-        return;
-      }
 
       const requestedMode: 'quick' | 'power' | 'auto' = mode;
       let usedMode: 'quick' | 'power' = 'quick';
@@ -125,8 +113,36 @@ router.post(
 router.get(
   '/balance',
   authMiddleware,
-  async (_req: AuthenticatedRequest, res: Response<ApiResponse<any>>): Promise<void> => {
+  async (req: AuthenticatedRequest, res: Response<ApiResponse<any>>): Promise<void> => {
     try {
+      const callerId = Number(req.user?.id || 0);
+      const workspaceIdRaw = req.query?.workspace_id;
+      let allowed = false;
+
+      if (workspaceIdRaw !== undefined && String(workspaceIdRaw).trim() !== '') {
+        const workspaceId = Number(workspaceIdRaw);
+        if (!Number.isSafeInteger(workspaceId) || workspaceId <= 0) {
+          res.status(400).json({
+            status: 'error',
+            message: 'Invalid workspace_id',
+          });
+          return;
+        }
+        allowed =
+          (await verifyWorkspaceAdmin(callerId, workspaceId)) ||
+          (await isVerifiedSuperAdmin(callerId));
+      } else {
+        allowed = await isVerifiedSuperAdmin(callerId);
+      }
+
+      if (!allowed) {
+        res.status(403).json({
+          status: 'error',
+          message: 'Admin privileges required to view email verification balance',
+        });
+        return;
+      }
+
       const balance = await getBalance();
 
       res.json({

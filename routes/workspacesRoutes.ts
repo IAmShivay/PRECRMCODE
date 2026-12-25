@@ -6,6 +6,8 @@ import {
   usersApi
 } from '../services/api.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { smtpTestRateLimiter } from '../middleware/rateLimiter.js';
+import { isVerifiedSuperAdmin } from '../utils/authHelpers.js';
 import { ROLE_OWNER, ROLE_MEMBER } from '../types/constants.js';
 import { workspaceAuthMiddleware } from '../middleware/workspaceAuth.js';
 import { adminOnlyMiddleware } from '../middleware/adminOnly.js';
@@ -108,7 +110,6 @@ const ENABLE_WORKSPACES_METRICS_LOGS =
   process.env.NODE_ENV !== 'production' ||
   String(process.env.WORKSPACES_METRICS_LOGS || '').toLowerCase() === 'true';
 
-const UNLIMITED_WORKSPACE_EMAIL = 'scraftstudio@gmail.com';
 const WORKSPACES_PAGE_SIZE = 100;
 
 function getOwnerWorkspacesFromCache(ownerId: number): Workspace[] | null {
@@ -195,6 +196,7 @@ async function fetchMemberWorkspaces(userId: number): Promise<{
 
   while (hasMoreMembers) {
     const response = await workspaceMembersApi.getWorkspaceMembers({
+      user_id: userId,
       page: memberPage,
       limit: WORKSPACES_PAGE_SIZE,
     }) as ApiResponse<WorkspaceMember[]>;
@@ -245,13 +247,85 @@ async function fetchMemberWorkspaces(userId: number): Promise<{
   };
 }
 
-async function canAuthenticatedUserCreateWorkspace(userId: number, email: string | undefined): Promise<boolean> {
-  if (email?.trim().toLowerCase() === UNLIMITED_WORKSPACE_EMAIL) {
+async function canAuthenticatedUserCreateWorkspace(userId: number, _email?: string | undefined): Promise<boolean> {
+  if (await isVerifiedSuperAdmin(userId)) {
     return true;
   }
 
   const { ownedWorkspaces } = await fetchOwnedWorkspaces(userId);
   return ownedWorkspaces.length === 0;
+}
+
+async function handleCreateWorkspaceMember(req: AuthenticatedRequest, res: Response<ApiResponse>): Promise<void> {
+  const workspaceId = Number((req.body as any)?.workspace_id);
+  const targetUserId = Number((req.body as any)?.user_id);
+  const role = String((req.body as any)?.role || '').trim().toLowerCase();
+  const createdAt = (req.body as any)?.created_at;
+  const userId = Number(req.user?.id);
+
+  if (!Number.isSafeInteger(workspaceId) || workspaceId <= 0 || !Number.isSafeInteger(targetUserId) || targetUserId <= 0) {
+    res.status(400).json({ status: 'error', message: 'Valid workspace_id and user_id are required' });
+    return;
+  }
+
+  if (role === ROLE_OWNER) {
+    res.status(400).json({ status: 'error', message: 'Cannot assign owner role via workspace members endpoint' });
+    return;
+  }
+
+  const isAdmin = await verifyWorkspaceAdmin(userId, workspaceId);
+  if (!isAdmin) {
+    res.status(403).json({
+      status: 'error',
+      message: 'Only workspace admins can add workspace members',
+    });
+    return;
+  }
+
+  const wsRes = (await workspacesApi.getWorkspaceById(workspaceId, true)) as ApiResponse<Workspace>;
+  const ws = Array.isArray(wsRes.data) ? wsRes.data[0] : wsRes.data;
+  if (wsRes.status !== 'success' || !ws) {
+    res.status(404).json({ status: 'error', message: 'Workspace not found' });
+    return;
+  }
+  if (Number(ws.owner_id) === targetUserId) {
+    res.status(409).json({ status: 'error', message: 'User is already the owner of this workspace' });
+    return;
+  }
+
+  const targetUserRes = (await usersApi.getUserById(targetUserId)) as ApiResponse<User>;
+  const targetUser = Array.isArray(targetUserRes.data) ? targetUserRes.data[0] : targetUserRes.data;
+  if (targetUserRes.status !== 'success' || !targetUser) {
+    res.status(404).json({ status: 'error', message: 'User not found' });
+    return;
+  }
+
+  const existingRes = (await workspaceMembersApi.getWorkspaceMembers({
+    workspace_id: workspaceId,
+    user_id: targetUserId,
+    limit: 100,
+    bypassCache: true,
+  })) as ApiResponse<WorkspaceMember[]>;
+  if (existingRes.status !== 'success') {
+    res.status(503).json({ status: 'error', message: 'Unable to verify existing workspace memberships' });
+    return;
+  }
+  const existingRows = Array.isArray(existingRes.data) ? existingRes.data : existingRes.data ? [existingRes.data] : [];
+  if (existingRows.some((m) => Number(m.workspace_id) === workspaceId && Number(m.user_id) === targetUserId)) {
+    res.status(409).json({ status: 'error', message: 'User is already a member of this workspace' });
+    return;
+  }
+
+  const response = (await workspaceMembersApi.addWorkspaceMember({
+    workspace_id: workspaceId,
+    user_id: targetUserId,
+    role,
+    ...(createdAt ? { created_at: createdAt } : {}),
+  })) as ApiResponse<WorkspaceMember>;
+  if (response.status === 'success') {
+    invalidateOwnerWorkspaceCacheForUser(targetUserId);
+  }
+  res.json(response);
 }
 
 router.get(
@@ -355,6 +429,7 @@ router.post(
   authMiddleware,
   workspaceAuthMiddleware,
   adminOnlyMiddleware,
+  smtpTestRateLimiter,
   async (
     req: AuthenticatedRequest<{ workspaceId: string }, {}, { to: string }>,
     res: Response<ApiResponse<{ messageId?: string }>>
@@ -701,23 +776,7 @@ router.post('/', authMiddleware, (req, res, next) => {
     //
     // Branch here so POST /api/workspace-members creates a membership record (not a workspace).
     if (req.baseUrl?.includes('/api/workspace-members')) {
-      const workspaceId = Number((req.body as any)?.workspace_id);
-      const userId = Number(req.user?.id);
-      const isAdmin = await verifyWorkspaceAdmin(userId, workspaceId);
-
-      if (!isAdmin) {
-        res.status(403).json({
-          status: 'error',
-          message: 'Only workspace admins can add workspace members',
-        });
-        return;
-      }
-
-      const response = await workspaceMembersApi.addWorkspaceMember(req.body) as ApiResponse<WorkspaceMember>;
-      if (response.status === 'success') {
-        invalidateOwnerWorkspaceCacheForUser((req.body as any)?.user_id);
-      }
-      res.json(response);
+      await handleCreateWorkspaceMember(req, res);
       return;
     }
 
@@ -941,29 +1000,47 @@ router.delete('/:id', authMiddleware, async (req: AuthenticatedRequest<{ id: str
     }
 
     const workspaceId: number = Number(id);
+    if (!Number.isSafeInteger(workspaceId) || workspaceId <= 0) {
+      res.status(400).json({ status: 'error', message: 'Invalid workspace ID' });
+      return;
+    }
     const invalidationUserIds = new Set<number>();
 
-    // Verify user is the workspace owner
-    const workspaceResponse = await workspacesApi.getWorkspaceById(workspaceId) as ApiResponse<Workspace>;
-    if (workspaceResponse.status === 'success' && workspaceResponse.data) {
-      const workspace: Workspace = Array.isArray(workspaceResponse.data)
-        ? workspaceResponse.data[0]
-        : workspaceResponse.data;
+    // Verify user is the workspace owner (fail CLOSED on errors or missing workspace)
+    const workspaceResponse = await workspacesApi.getWorkspaceById(workspaceId, true) as ApiResponse<Workspace>;
+    if (workspaceResponse.status !== 'success') {
+      res.status(503).json({
+        status: 'error',
+        error: 'Unable to verify workspace ownership',
+      });
+      return;
+    }
 
-      if (workspace && Number(workspace.owner_id) !== userId) {
-        const errorResponse: AuthErrorResponse = {
-          success: false,
-          status: 'error',
-          error: 'Only the workspace owner can delete the workspace',
-        };
-        res.status(403).json(errorResponse);
-        return;
-      }
+    const workspace: Workspace | undefined = Array.isArray(workspaceResponse.data)
+      ? workspaceResponse.data[0]
+      : workspaceResponse.data;
 
-      const ownerId = Number(workspace?.owner_id);
-      if (Number.isFinite(ownerId) && ownerId > 0) {
-        invalidationUserIds.add(ownerId);
-      }
+    if (!workspace || Number(workspace.id) !== workspaceId) {
+      res.status(404).json({
+        status: 'error',
+        error: 'Workspace not found',
+      });
+      return;
+    }
+
+    if (Number(workspace.owner_id) !== userId) {
+      const errorResponse: AuthErrorResponse = {
+        success: false,
+        status: 'error',
+        error: 'Only the workspace owner can delete the workspace',
+      };
+      res.status(403).json(errorResponse);
+      return;
+    }
+
+    const ownerId = Number(workspace.owner_id);
+    if (Number.isFinite(ownerId) && ownerId > 0) {
+      invalidationUserIds.add(ownerId);
     }
 
     try {
@@ -996,23 +1073,7 @@ router.delete('/:id', authMiddleware, async (req: AuthenticatedRequest<{ id: str
 
 router.post('/workspace-members', authMiddleware, validate(createWorkspaceMemberSchema), async (req: AuthenticatedRequest<{}, {}, any>, res: Response<ApiResponse>): Promise<void> => {
   try {
-    const workspaceId = Number(req.body?.workspace_id);
-    const userId = Number(req.user?.id);
-    const isAdmin = await verifyWorkspaceAdmin(userId, workspaceId);
-
-    if (!isAdmin) {
-      res.status(403).json({
-        status: 'error',
-        message: 'Only workspace admins can add workspace members',
-      });
-      return;
-    }
-
-    const response = await workspaceMembersApi.addWorkspaceMember(req.body) as ApiResponse<WorkspaceMember>;
-    if (response.status === 'success') {
-      invalidateOwnerWorkspaceCacheForUser((req.body as any)?.user_id);
-    }
-    res.json(response);
+    await handleCreateWorkspaceMember(req, res);
   } catch (error) {
     console.error('Error in POST /api/workspace-members:', error);
     res.status(500).json({ status: 'error', message: 'Failed to create workspace member' });
@@ -1069,7 +1130,7 @@ router.get('/:workspaceId/members', authMiddleware, workspaceAuthMiddleware, asy
   }
 });
 
-router.post('/:workspaceId/members/invite', authMiddleware, workspaceAuthMiddleware, adminOnlyMiddleware, validate(inviteMemberSchema), async (req: AuthenticatedRequest<{ workspaceId: string }, {}, InviteMemberBody>, res: Response<ApiResponse<WorkspaceMember | { token: string; email: string; expiresAt: string }>>): Promise<void> => {
+router.post('/:workspaceId/members/invite', authMiddleware, workspaceAuthMiddleware, adminOnlyMiddleware, validate(inviteMemberSchema), async (req: AuthenticatedRequest<{ workspaceId: string }, {}, InviteMemberBody>, res: Response<ApiResponse<WorkspaceMember | { email: string; expiresAt: string }>>): Promise<void> => {
   try {
     const { workspaceId } = req.params;
     const { email } = req.body || {};
@@ -1228,33 +1289,14 @@ router.post('/:workspaceId/members/invite', authMiddleware, workspaceAuthMiddlew
             templateEventId: storedTemplate?.eventId,
           });
 
-          let inviteToken: string | undefined;
+          // Clean up any stale pending invitation for this existing user (do not create a ghost invite).
           try {
             const invitationHelpers = (await import('./invitationRoutes.js')).invitationHelpers;
             if (invitationHelpers) {
-              const token = invitationHelpers.generateInviteToken();
-              const expiresAt = new Date();
-              expiresAt.setDate(expiresAt.getDate() + 7);
-              await invitationHelpers.addInvitation({
-                workspace_id: workspaceIdNum,
-                email: normalizedEmail,
-                token,
-                invited_by: Number(req.user?.id || 0),
-                role: (req.body.role as any) || 'member',
-                status: 'pending',
-                expires_at: expiresAt.toISOString().slice(0, 19).replace('T', ' '),
-              });
-              inviteToken = token;
-              logJson('info', 'workspace_invitation_created_existing_user', {
-                traceId,
-                workspaceId: workspaceIdNum,
-                invitedEmail: maskEmail(normalizedEmail),
-                token: token.substring(0, 8) + '...',
-                expiresAt: expiresAt.toISOString().slice(0, 19).replace('T', ' '),
-              });
+              await invitationHelpers.removeInvitationByEmail(workspaceIdNum, normalizedEmail);
             }
           } catch (invErr) {
-            console.warn('[Invite] Could not create invitation for existing user:', (invErr as Error).message);
+            console.warn('[Invite] Could not clear stale pending invitation for existing user:', (invErr as Error).message);
           }
 
           const emailResult = await sendWorkspaceInviteEmail({
@@ -1264,7 +1306,6 @@ router.post('/:workspaceId/members/invite', authMiddleware, workspaceAuthMiddlew
             workspaceId: workspaceIdNum,
             template: storedTemplate.template,
             traceId,
-            ...(inviteToken ? { inviteToken } : {}),
           });
 
           if (!emailResult.sent) {
@@ -1362,10 +1403,11 @@ router.post('/:workspaceId/members/invite', authMiddleware, workspaceAuthMiddlew
           invitedEmail: maskEmail(normalizedEmail),
           err: errorToLogObject(invStoreErr),
         });
-        const fallbackEmail = String(invStoreErr instanceof Error ? invStoreErr.message : invStoreErr);
-        if (fallbackEmail.includes('Incorrect datetime') || fallbackEmail.includes('expires_at')) {
+        const fallbackMessage = String(invStoreErr instanceof Error ? invStoreErr.message : invStoreErr);
+        if (fallbackMessage.includes('Incorrect datetime') || fallbackMessage.includes('expires_at')) {
           throw new Error('Invitation date format error - please contact support');
         }
+        throw new Error('Failed to persist invitation');
       }
 
       logJson('info', 'workspace_invitation_created', {
@@ -1376,81 +1418,80 @@ router.post('/:workspaceId/members/invite', authMiddleware, workspaceAuthMiddlew
         expiresAt: invitation.expires_at,
       });
 
-      // Get workspace name and inviter name for email
+      // Get workspace name and inviter name and await email delivery so response reflects actual status.
       let workspaceName: string = `Workspace ${workspaceId}`;
-      (async () => {
-        try {
-          const workspaceRes = await workspacesApi.getWorkspaceById(Number(workspaceId)) as ApiResponse<Workspace>;
-          if (workspaceRes.status === 'success' && workspaceRes.data) {
-            const ws = Array.isArray(workspaceRes.data) ? workspaceRes.data[0] : workspaceRes.data;
-            if (ws?.name) workspaceName = ws.name;
-          }
-        } catch (wsErr) {
-          console.warn('[Invite] Could not load workspace name for email:', (wsErr as Error).message);
+      try {
+        const workspaceRes = await workspacesApi.getWorkspaceById(Number(workspaceId)) as ApiResponse<Workspace>;
+        if (workspaceRes.status === 'success' && workspaceRes.data) {
+          const ws = Array.isArray(workspaceRes.data) ? workspaceRes.data[0] : workspaceRes.data;
+          if (ws?.name) workspaceName = ws.name;
         }
+      } catch (wsErr) {
+        console.warn('[Invite] Could not load workspace name for email:', (wsErr as Error).message);
+      }
 
-        let inviterName: string = req.user?.email || 'Someone';
-        try {
-          const inviterId = Number(req.user?.id || 0);
-          if (inviterId) {
-            const inviterRes = await usersApi.getUserById(inviterId) as ApiResponse<User>;
-            if (inviterRes.status === 'success' && inviterRes.data) {
-              const inviter = Array.isArray(inviterRes.data) ? inviterRes.data[0] : inviterRes.data;
-              inviterName = inviter?.name || inviter?.email || inviterName;
-            }
+      let inviterName: string = req.user?.email || 'Someone';
+      try {
+        const inviterId = Number(req.user?.id || 0);
+        if (inviterId) {
+          const inviterRes = await usersApi.getUserById(inviterId) as ApiResponse<User>;
+          if (inviterRes.status === 'success' && inviterRes.data) {
+            const inviter = Array.isArray(inviterRes.data) ? inviterRes.data[0] : inviterRes.data;
+            inviterName = inviter?.name || inviter?.email || inviterName;
           }
-        } catch (inviterErr) {
-          console.warn('[Invite] Could not load inviter name for email:', (inviterErr as Error).message);
         }
+      } catch (inviterErr) {
+        console.warn('[Invite] Could not load inviter name for email:', (inviterErr as Error).message);
+      }
 
-        // Send invitation email
-        try {
-          const storedTemplate = await getWorkspaceInviteEmailTemplate(Number(workspaceId));
-          const emailResult = await sendWorkspaceInviteEmail({
-            to: normalizedEmail,
-            inviterName,
-            workspaceName,
-            workspaceId: Number(workspaceId),
-            template: storedTemplate.template,
-            traceId,
-            inviteToken: token, // Pass invitation token for new users
-          });
+      let responseMessage = 'Invitation sent! The user will receive an email to create an account and join the workspace.';
+      try {
+        const storedTemplate = await getWorkspaceInviteEmailTemplate(Number(workspaceId));
+        const emailResult = await sendWorkspaceInviteEmail({
+          to: normalizedEmail,
+          inviterName,
+          workspaceName,
+          workspaceId: Number(workspaceId),
+          template: storedTemplate.template,
+          traceId,
+          inviteToken: token,
+        });
 
-          if (emailResult.sent) {
-            logJson('info', 'workspace_invitation_email_sent', {
-              traceId,
-              workspaceId: Number(workspaceId),
-              invitedEmail: maskEmail(normalizedEmail),
-              messageId: (emailResult as any)?.messageId,
-            });
-          } else {
-            const detail = emailResult.skipped ? emailResult.reason : emailResult.error;
-            logJson('warn', 'workspace_invitation_email_not_sent', {
-              traceId,
-              workspaceId: Number(workspaceId),
-              invitedEmail: maskEmail(normalizedEmail),
-              detail,
-            });
-          }
-        } catch (emailErr) {
-          console.error('[Invite] Error sending invitation email:', emailErr);
-          logJson('error', 'workspace_invitation_email_exception', {
+        if (emailResult.sent) {
+          logJson('info', 'workspace_invitation_email_sent', {
             traceId,
             workspaceId: Number(workspaceId),
             invitedEmail: maskEmail(normalizedEmail),
-            err: errorToLogObject(emailErr),
+            messageId: (emailResult as any)?.messageId,
+          });
+        } else {
+          const detail = emailResult.skipped ? emailResult.reason : emailResult.error;
+          responseMessage = `Invitation created, but invite email was not sent. (${detail})`;
+          logJson('warn', 'workspace_invitation_email_not_sent', {
+            traceId,
+            workspaceId: Number(workspaceId),
+            invitedEmail: maskEmail(normalizedEmail),
+            detail,
           });
         }
-      })();
+      } catch (emailErr) {
+        console.error('[Invite] Error sending invitation email:', emailErr);
+        responseMessage = `Invitation created, but invite email failed (traceId: ${traceId}).`;
+        logJson('error', 'workspace_invitation_email_exception', {
+          traceId,
+          workspaceId: Number(workspaceId),
+          invitedEmail: maskEmail(normalizedEmail),
+          err: errorToLogObject(emailErr),
+        });
+      }
 
       res.json({
         status: 'success',
         data: {
-          token,
           email: normalizedEmail,
           expiresAt: invitation.expires_at,
         },
-        message: 'Invitation sent! The user will receive an email to create an account and join the workspace.',
+        message: responseMessage,
       });
     }
   } catch (error) {
@@ -1715,8 +1756,17 @@ router.get('/:workspaceId/invitations', authMiddleware, workspaceAuthMiddleware,
       return;
     }
     const pendingInvites = await invitationHelpers.getPendingInvitations(Number(workspaceId));
-    console.log(`[DEBUG] Pending invites for ${workspaceId}:`, pendingInvites);
-    res.json({ status: 'success', data: pendingInvites });
+    const sanitized = pendingInvites.map((invite: any) => ({
+      id: invite.id,
+      workspace_id: invite.workspace_id,
+      email: invite.email,
+      role: invite.role,
+      status: invite.status,
+      invited_by: invite.invited_by,
+      expires_at: invite.expires_at,
+      created_at: invite.created_at,
+    }));
+    res.json({ status: 'success', data: sanitized });
   } catch (error) {
     console.error('Error in GET /api/workspaces/:workspaceId/invitations:', error);
     res.status(500).json({ status: 'error', message: 'Failed to fetch invitations' });

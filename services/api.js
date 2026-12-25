@@ -915,7 +915,6 @@ export const dealAssociationsApi = {
     if (params?.workspace_id) queryParams.append('workspace_id', params.workspace_id.toString());
     if (params?.source_deal_id) queryParams.append('source_deal_id', params.source_deal_id.toString());
     if (params?.target_deal_id) queryParams.append('target_deal_id', params.target_deal_id.toString());
-    if (params?.deal_id) queryParams.append('source_deal_id', params.deal_id.toString());
     if (params?.limit) queryParams.append('limit', params.limit.toString());
     const queryString = queryParams.toString();
     const endpoint = `/read/deal_associations?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;

@@ -8,7 +8,7 @@ import { EyeIcon, EyeSlashIcon } from '@heroicons/react/24/outline';
 const LoginForm: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { login, isAuthenticated, workspaces } = useAuth();
+  const { login, completeOAuthLogin, isAuthenticated, workspaces } = useAuth();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -32,6 +32,54 @@ const LoginForm: React.FC = () => {
       sessionStorage.removeItem('test_login_password');
     }
   }, []);
+
+  // Complete OAuth login via single-use fragment code (never reads JWT from URL)
+  useEffect(() => {
+    const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    const oauthCode = hashParams.get('oauth_code');
+    const searchParams = new URLSearchParams(window.location.search);
+    const oauthError = searchParams.get('error');
+
+    if (!oauthCode && !oauthError) return;
+
+    window.history.replaceState({}, '', '/login');
+
+    if (oauthError) {
+      const messages: Record<string, string> = {
+        account_exists_use_password:
+          'An account with this email already exists. Please sign in with your email and password.',
+        no_account_found:
+          'No account found for this Facebook email. Please sign up first.',
+        email_required:
+          'Facebook did not share an email address. Please allow email access or sign up with email.',
+        invalid_state: 'Your sign-in session expired or was invalid. Please try again.',
+        state_replayed: 'This sign-in link was already used. Please try again.',
+        missing_code_or_state: 'Sign-in could not be completed. Please try again.',
+        oauth_failed: 'Facebook sign-in failed. Please try again.',
+      };
+      setFormError(messages[oauthError] || 'Sign-in failed. Please try again.');
+      return;
+    }
+
+    if (oauthCode) {
+      setIsLoading(true);
+      setFormError('');
+      completeOAuthLogin(oauthCode)
+        .then(() => {
+          setLoginSuccess(true);
+        })
+        .catch((error) => {
+          if (error instanceof ApiError) {
+            setFormError(error.message);
+          } else {
+            setFormError('Failed to complete sign-in. Please try again.');
+          }
+        })
+        .finally(() => {
+          setIsLoading(false);
+        });
+    }
+  }, [completeOAuthLogin]);
 
   // Redirect after login – go back to the originally requested route when present
   useEffect(() => {

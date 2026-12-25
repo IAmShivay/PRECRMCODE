@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express';
 import { workspacesApi, workspaceMembersApi, usersApi, workspaceInvitationsApi, webhookLogsApi } from '../services/api.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { invitePublicRateLimiter } from '../middleware/rateLimiter.js';
 import {
   ApiResponse,
   WorkspaceMember,
@@ -206,6 +207,7 @@ async function removeInvitationByEmail(workspaceId: number, email: string): Prom
 // GET /api/invitations/:token/validate - Validate an invitation token
 router.get(
   '/:token/validate',
+  invitePublicRateLimiter,
   async (
     req: Request<{ token: string }>,
     res: Response<ApiResponse<any>>
@@ -288,6 +290,7 @@ router.get(
 // POST /api/invitations/:token/accept - Accept an invitation (after user signup/login)
 router.post(
   '/:token/accept',
+  invitePublicRateLimiter,
   authMiddleware,
   async (
     req: AuthenticatedRequest<{ token: string }>,

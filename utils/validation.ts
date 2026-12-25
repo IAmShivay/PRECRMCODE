@@ -113,11 +113,16 @@ export const optionalNameSchema = z
   .transform(stripHtmlTags)
   .optional();
 
-/** Password: min 8, max 128 */
+/** Password: trimmed, min 8, max 128 */
 export const passwordSchema = z
   .string()
-  .min(8, 'Password must be at least 8 characters')
-  .max(128, 'Password must be at most 128 characters');
+  .transform((v) => v.trim())
+  .pipe(
+    z
+      .string()
+      .min(8, 'Password must be at least 8 characters')
+      .max(128, 'Password must be at most 128 characters')
+  );
 
 /** Phone: trimmed, max 20, optional */
 export const phoneSchema = z
@@ -208,7 +213,15 @@ export const dealCustomFieldsSchema = z.array(z.object({
 
 export const updateDealConfigurationSchema = updateDealStagesSchema.extend({
   fields: dealCustomFieldsSchema,
-  required_documents: z.array(z.string().trim().min(1).max(60).transform(stripHtmlTags).pipe(z.string().trim().min(1).max(60)).transform((kind) => kind.toLowerCase())).max(20).default([]),
+  required_documents: z.array(
+    z.string()
+      .trim()
+      .min(1)
+      .max(60)
+      .transform(stripHtmlTags)
+      .transform((kind) => kind.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60))
+      .pipe(z.string().min(1))
+  ).max(20).transform((kinds) => [...new Set(kinds)]).default([]),
 }).strict().superRefine((config, ctx) => {
   const slugs = new Set(config.stages.map((stage) => stage.slug));
   for (const field of config.fields) {
@@ -252,6 +265,27 @@ export const signupSchema = z.object({
   accepted_terms_at: z.string().trim().min(1, 'accepted_terms_at is required').max(50),
 });
 
+export const adminResetPasswordSchema = z
+  .object({
+    user_id: z.coerce.number().int().positive('Valid user_id is required'),
+    new_password: passwordSchema,
+  })
+  .strict();
+
+export const updateUserSchema = z
+  .object({
+    name: nameSchema.optional(),
+    email: emailSchema.optional(),
+    accepted_terms: flagInt.optional(),
+    accepted_terms_at: z.string().trim().max(50).optional(),
+  })
+  .strict();
+
+export const emailVerifySchema = z.object({
+  email: emailSchema,
+  mode: z.enum(['quick', 'power', 'auto']).optional().default('auto'),
+});
+
 // ============ LEAD SCHEMAS ============
 
 export const createLeadSchema = z
@@ -282,7 +316,20 @@ export const updateLeadSchema = z
     phone_valid: flagInt.optional(),
     email_verified_at: z.string().trim().max(30).optional(),
     email_verification_status: z
-      .enum(['valid', 'invalid', 'disposable', 'spamtrap'])
+      .enum([
+        'valid',
+        'safe',
+        'risky',
+        'invalid',
+        'disposable',
+        'spamtrap',
+        'unknown',
+        'deliverable',
+        'undeliverable',
+        'unknown_accept_all',
+        'pending',
+        'unverified',
+      ])
       .optional(),
     deleted_at: z.string().trim().max(30).optional().nullable(),
     user_id: z.coerce.number().int().positive().optional().nullable(),
@@ -297,6 +344,7 @@ export const bulkImportSchema = z.object({
     .max(5000, 'rows exceeds limit (5000)'),
   mode: z.enum(['create', 'upsert_email']).default('create'),
   verify_emails: z.boolean().optional().default(false),
+  send_notifications: z.boolean().optional().default(false),
   concurrency: z.coerce.number().int().min(1).max(5).optional().default(2),
 });
 
@@ -330,7 +378,7 @@ export const createDealSchema = z.object({
 export const updateDealSchema = z
   .object({
     custom_fields: dealFieldValuesSchema.optional(),
-    name: z.string().trim().max(200).transform(stripHtmlTags).optional(),
+    name: z.string().trim().min(1, 'Deal name cannot be empty').max(200).transform(stripHtmlTags).pipe(z.string().trim().min(1, 'Deal name cannot be empty')).optional(),
     value: z.coerce.number().min(0).optional(),
     contact: z.string().trim().max(200).transform(stripHtmlTags).optional(),
     owner_id: z.coerce.number().int().positive().optional().nullable(),
@@ -475,7 +523,7 @@ export const inviteMemberSchema = z.object({
 export const createWorkspaceMemberSchema = z.object({
   workspace_id: workspaceIdSchema,
   user_id: z.coerce.number().int().positive(),
-  role: z.enum(['owner', 'admin', 'manager', 'member', 'viewer']),
+  role: memberRoleEnum,
   created_at: z.string().trim().max(30).optional(),
 });
 

@@ -1,6 +1,7 @@
 import { Router, Response } from 'express';
 import { leadStatusesApi, workspacesApi, workspaceMembersApi, leadsApi } from '../services/api.js';
 import { authMiddleware } from '../middleware/auth.js';
+import { getWorkspaceAccess } from '../services/workspacePermissions.js';
 import { ApiResponse, LeadStatus, LeadStatusCreateData, AuthenticatedRequest, AuthErrorResponse, Lead } from '../types/index.js';
 import { validate, createLeadStatusSchema, updateLeadStatusSchema } from '../utils/validation.js';
 
@@ -263,16 +264,14 @@ router.post('/', authMiddleware, validate(createLeadStatusSchema), async (req: A
       return;
     }
 
-    req.params = { workspaceId: workspace_id.toString() };
-    const { workspaceAuthMiddleware } = await import('../middleware/workspaceAuth.js');
-    await new Promise<void>((resolve, reject) => {
-      workspaceAuthMiddleware(req, res, (err: any) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-
-    if (req.userRole !== 'admin') {
+    let access;
+    try {
+      access = await getWorkspaceAccess(Number(req.user?.id), Number(workspace_id));
+    } catch {
+      res.status(503).json({ status: 'error', error: 'Unable to verify workspace access' });
+      return;
+    }
+    if (!access.hasAccess || access.role !== 'admin') {
       const errorResponse: AuthErrorResponse = {
         success: false,
         status: 'error',
@@ -315,7 +314,6 @@ router.put('/:id', authMiddleware, validate(updateLeadStatusSchema), async (req:
   try {
     const { id } = req.params;
     const { workspace_id } = req.body || {};
-    const { workspaceAuthMiddleware } = await import('../middleware/workspaceAuth.js');
 
     if (!workspace_id) {
       try {
@@ -349,15 +347,14 @@ router.put('/:id', authMiddleware, validate(updateLeadStatusSchema), async (req:
       return;
     }
 
-    req.params = { id, workspaceId: finalWorkspaceId.toString() };
-    await new Promise<void>((resolve, reject) => {
-      workspaceAuthMiddleware(req, res, (err: any) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-
-    if (req.userRole !== 'admin') {
+    let access;
+    try {
+      access = await getWorkspaceAccess(Number(req.user?.id), finalWorkspaceId);
+    } catch {
+      res.status(503).json({ status: 'error', error: 'Unable to verify workspace access' });
+      return;
+    }
+    if (!access.hasAccess || access.role !== 'admin') {
       const errorResponse: AuthErrorResponse = {
         success: false,
         status: 'error',
@@ -413,7 +410,6 @@ router.delete('/:id', authMiddleware, async (req: AuthenticatedRequest<{ id: str
   try {
     const { id } = req.params;
     const statusId = Number(id);
-    const { workspaceAuthMiddleware } = await import('../middleware/workspaceAuth.js');
 
     if (!Number.isFinite(statusId) || statusId <= 0) {
       const errorResponse: ApiResponse = {
@@ -452,15 +448,14 @@ router.delete('/:id', authMiddleware, async (req: AuthenticatedRequest<{ id: str
       return;
     }
 
-    req.params = { id, workspaceId: workspaceId.toString() };
-    await new Promise<void>((resolve, reject) => {
-      workspaceAuthMiddleware(req, res, (err: any) => {
-        if (err) reject(err);
-        else resolve();
-      });
-    });
-
-    if (req.userRole !== 'admin') {
+    let access;
+    try {
+      access = await getWorkspaceAccess(Number(req.user?.id), workspaceId);
+    } catch {
+      res.status(503).json({ status: 'error', error: 'Unable to verify workspace access' });
+      return;
+    }
+    if (!access.hasAccess || access.role !== 'admin') {
       const errorResponse: AuthErrorResponse = {
         success: false,
         status: 'error',

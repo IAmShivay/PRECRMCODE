@@ -211,6 +211,7 @@ export default function CustomFieldsManager({ workspaceId, onFieldsChange }: Cus
 
     try {
       const response = await updateWorkspaceCustomField(field.id, {
+        workspace_id: workspaceId,
         is_active: newValue,
       });
 

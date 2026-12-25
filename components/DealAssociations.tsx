@@ -7,9 +7,10 @@ import type { DealAssociationType } from '../types/constants';
 interface Props {
   workspaceId: number;
   dealId: number;
+  canEdit?: boolean;
 }
 
-export default function DealAssociations({ workspaceId, dealId }: Props) {
+export default function DealAssociations({ workspaceId, dealId, canEdit = true }: Props) {
   const [associations, setAssociations] = useState<any[]>([]);
   const [deals, setDeals] = useState<any[]>([]);
   const [targetId, setTargetId] = useState<string>('');
@@ -84,32 +85,34 @@ export default function DealAssociations({ workspaceId, dealId }: Props) {
 
   return (
     <div className="space-y-4">
-      <div className="flex gap-2 items-end">
-        <div className="flex-1">
-          <label className="block text-sm font-medium">Link deal</label>
-          <select value={targetId} onChange={(e) => setTargetId(e.target.value)} className="w-full border rounded px-3 py-2">
-            <option value="">Select a deal</option>
-            {availableDeals.map((d: any) => (
-              <option key={d.id} value={String(d.id)}>
-                {d.name} (#{d.id} — {d.stage})
-              </option>
-            ))}
-          </select>
+      {canEdit && (
+        <div className="flex gap-2 items-end">
+          <div className="flex-1">
+            <label className="block text-sm font-medium">Link deal</label>
+            <select value={targetId} onChange={(e) => setTargetId(e.target.value)} className="w-full border rounded px-3 py-2">
+              <option value="">Select a deal</option>
+              {availableDeals.map((d: any) => (
+                <option key={d.id} value={String(d.id)}>
+                  {d.name} (#{d.id} — {d.stage})
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-sm font-medium">Type</label>
+            <select value={type} onChange={(e) => setType(e.target.value as DealAssociationType)} className="border rounded px-3 py-2">
+              {DEAL_ASSOCIATION_TYPES.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+          </div>
+          <button onClick={handleCreate} className="bg-black text-white px-4 py-2 rounded">
+            Link
+          </button>
         </div>
-        <div>
-          <label className="block text-sm font-medium">Type</label>
-          <select value={type} onChange={(e) => setType(e.target.value as DealAssociationType)} className="border rounded px-3 py-2">
-            {DEAL_ASSOCIATION_TYPES.map((t) => (
-              <option key={t} value={t}>
-                {t}
-              </option>
-            ))}
-          </select>
-        </div>
-        <button onClick={handleCreate} className="bg-black text-white px-4 py-2 rounded">
-          Link
-        </button>
-      </div>
+      )}
       {error && <div className="text-sm text-red-600">{error}</div>}
       {loading ? (
         <div className="text-sm">Loading...</div>
@@ -130,9 +133,11 @@ export default function DealAssociations({ workspaceId, dealId }: Props) {
                 <span className="text-sm min-w-0 flex-1">
                   {relationLabel} <span className="text-xs text-gray-400">({a.type})</span>
                 </span>
-                <button onClick={() => handleDelete(a.id)} className="text-sm text-red-600 shrink-0">
-                  Unlink
-                </button>
+                {canEdit && (
+                  <button onClick={() => handleDelete(a.id)} className="text-sm text-red-600 shrink-0">
+                    Unlink
+                  </button>
+                )}
               </li>
             );
           })}
