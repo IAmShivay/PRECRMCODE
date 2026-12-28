@@ -46,6 +46,28 @@ export async function streamAiChat(
 
   const decoder = new TextDecoder();
   let buffer = '';
+  let currentEvent = 'delta';
+
+  const handleLine = (trimmed: string) => {
+    if (!trimmed) return;
+    if (trimmed.startsWith('event:')) {
+      currentEvent = trimmed.slice(6).trim();
+    } else if (trimmed.startsWith('data:')) {
+      const jsonStr = trimmed.slice(5).trim();
+      try {
+        const parsed = JSON.parse(jsonStr);
+        onEvent({
+          type: currentEvent as any,
+          text: parsed.text,
+          tool: parsed.tool,
+          input: parsed.input,
+          result: parsed.result,
+          ticket: parsed.ticket,
+          message: parsed.message,
+        });
+      } catch {}
+    }
+  };
 
   while (true) {
     const { done, value } = await reader.read();
@@ -53,29 +75,14 @@ export async function streamAiChat(
     buffer += decoder.decode(value, { stream: true });
     const lines = buffer.split('\n');
     buffer = lines.pop() || '';
-
-    let currentEvent = 'delta';
     for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      if (trimmed.startsWith('event:')) {
-        currentEvent = trimmed.slice(6).trim();
-      } else if (trimmed.startsWith('data:')) {
-        const jsonStr = trimmed.slice(5).trim();
-        try {
-          const parsed = JSON.parse(jsonStr);
-          onEvent({
-            type: currentEvent as any,
-            text: parsed.text,
-            tool: parsed.tool,
-            input: parsed.input,
-            result: parsed.result,
-            ticket: parsed.ticket,
-            message: parsed.message,
-          });
-        } catch {}
-      }
+      handleLine(line.trim());
     }
+  }
+
+  buffer += decoder.decode();
+  for (const line of buffer.split('\n')) {
+    handleLine(line.trim());
   }
 }
 
@@ -159,6 +166,9 @@ export async function revokeMcpToken(workspaceId: number, tokenId: number): Prom
     }
   );
 
-  const json = await response.json();
+  const json = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(json.message || 'Failed to revoke token');
+  }
   return json.status === 'success';
 }

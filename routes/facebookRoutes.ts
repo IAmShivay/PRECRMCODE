@@ -16,6 +16,7 @@ import {
   getFacebookForms,
   getFacebookFormFields,
   getFacebookFormMapping,
+  getStoredFacebookPageToken,
   saveFacebookFormMapping,
   deleteFacebookFormMapping,
   listFacebookFormMappings,
@@ -132,26 +133,10 @@ function resolveAllowedReturnToOrigins(requestOrigin: string): Set<string> {
   return allowed;
 }
 
-function peekFacebookStateForRedirect(state: unknown): { workspaceId?: number; returnTo?: string } | null {
-  const raw = String(state || '').trim();
-  const [encodedPayload] = raw.split('.', 2);
-  if (!encodedPayload) return null;
-
-  try {
-    const payload = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf8')) as {
-      workspaceId?: unknown;
-      returnTo?: unknown;
-    };
-    const workspaceId = Number(payload?.workspaceId);
-    const returnTo = typeof payload?.returnTo === 'string' ? payload.returnTo : undefined;
-
-    return {
-      ...(Number.isFinite(workspaceId) && workspaceId > 0 ? { workspaceId } : {}),
-      ...(returnTo ? { returnTo } : {}),
-    };
-  } catch {
-    return null;
-  }
+function sanitizeFormMappingForResponse<T extends FacebookFormMapping | null | undefined>(mapping: T): T {
+  if (!mapping) return mapping;
+  const { page_access_token: _pageAccessToken, ...rest } = mapping;
+  return rest as T;
 }
 
 function getFacebookIntegrationPath(workspaceId?: number): string {
@@ -272,7 +257,7 @@ router.get(
       const returnToOrigin = normalizeOrigin(returnToRaw);
       const allowedReturnTo = resolveAllowedReturnToOrigins(requestOrigin);
       const safeReturnTo = returnToOrigin && allowedReturnTo.has(returnToOrigin) ? returnToOrigin : undefined;
-      const state = createFacebookStateToken(workspaceId, userId, safeReturnTo);
+      const state = await createFacebookStateToken(workspaceId, userId, safeReturnTo);
       const authUrl = buildFacebookOAuthUrl(redirectUri, state);
 
       console.log('[Facebook OAuth] Start', { workspaceId, userId, redirectUri });
@@ -316,18 +301,19 @@ router.get(
 
       const requestOrigin = getRequestOrigin(req);
       const decodedState = state
-        ? (() => {
-            try {
-              return verifyFacebookStateToken(String(state));
-            } catch {
-              return null;
-            }
-          })()
+        ? await verifyFacebookStateToken(String(state)).catch(() => null)
         : null;
-      const redirectState = decodedState || peekFacebookStateForRedirect(state);
+
+      // Only a signature-verified state may steer the redirect — and its returnTo
+      // must still be on the allowlist for this request's origin.
+      const allowedReturnTo = resolveAllowedReturnToOrigins(requestOrigin);
+      const verifiedReturnTo =
+        decodedState?.returnTo && allowedReturnTo.has(normalizeOrigin(decodedState.returnTo) || '')
+          ? decodedState.returnTo
+          : undefined;
 
       const appRedirectBase = (
-        redirectState?.returnTo ||
+        verifiedReturnTo ||
         getAppOrigin(requestOrigin) ||
         ''
       ).replace(/\/+$/, '');
@@ -340,7 +326,7 @@ router.get(
 
       if (fbError) {
         console.error('Facebook OAuth error:', fbError, error_description);
-        const redirectUrl = buildFacebookIntegrationRedirect(appRedirectBase, redirectState?.workspaceId, {
+        const redirectUrl = buildFacebookIntegrationRedirect(appRedirectBase, decodedState?.workspaceId, {
           error: String(fbError),
         });
         res.redirect(redirectUrl);
@@ -348,7 +334,7 @@ router.get(
       }
 
       if (!code || !state) {
-        const redirectUrl = buildFacebookIntegrationRedirect(appRedirectBase, redirectState?.workspaceId, {
+        const redirectUrl = buildFacebookIntegrationRedirect(appRedirectBase, decodedState?.workspaceId, {
           error: 'missing_code_or_state',
         });
         res.redirect(redirectUrl);
@@ -356,7 +342,7 @@ router.get(
       }
 
       if (!decodedState) {
-        const redirectUrl = buildFacebookIntegrationRedirect(appRedirectBase, redirectState?.workspaceId, {
+        const redirectUrl = buildFacebookIntegrationRedirect(appRedirectBase, undefined, {
           error: 'invalid_state',
         });
         res.redirect(redirectUrl);
@@ -395,9 +381,8 @@ router.get(
         error?.message && typeof error.message === 'string'
           ? error.message
           : 'oauth_failed';
-      const redirectState = peekFacebookStateForRedirect((req.query as any)?.state);
 
-      const redirectUrl = buildFacebookIntegrationRedirect(appRedirectBase, redirectState?.workspaceId, {
+      const redirectUrl = buildFacebookIntegrationRedirect(appRedirectBase, undefined, {
         error: message,
       });
       res.redirect(redirectUrl);
@@ -588,7 +573,16 @@ router.get(
         return;
       }
 
-      const fields = await getFacebookFormFields(formId, connection.access_token);
+      // Prefer the stored page token; leadgen form endpoints require page-level access.
+      let pageToken = await getStoredFacebookPageToken(workspaceId, userId, formId);
+      if (!pageToken) {
+        const mapping = await getFacebookFormMapping(workspaceId, userId, formId);
+        const pages = await getFacebookPages(connection.access_token);
+        const page = mapping?.page_id ? pages.find((p) => p.id === mapping.page_id) : undefined;
+        if (page?.access_token) pageToken = page.access_token;
+      }
+
+      const fields = await getFacebookFormFields(formId, pageToken || connection.access_token);
       res.json({
         status: 'success',
         data: fields,
@@ -629,11 +623,11 @@ router.get(
         return;
       }
 
-      // List mappings for the current user
-      const mappings = await listFacebookFormMappings(workspaceId, userId);
+      // Mappings are shared across the workspace — list all of them.
+      const mappings = await listFacebookFormMappings(workspaceId);
       res.json({
         status: 'success',
-        data: mappings,
+        data: mappings.map((m) => sanitizeFormMappingForResponse(m)),
       });
     } catch (error: any) {
       console.error('Error in GET /api/facebook/:workspaceId/mappings:', error);
@@ -683,7 +677,7 @@ router.get(
 
       res.json({
         status: 'success',
-        data: mapping,
+        data: sanitizeFormMappingForResponse(mapping),
       });
     } catch (error: any) {
       console.error('Error in GET /api/facebook/:workspaceId/mappings/:formId:', error);
@@ -734,31 +728,42 @@ router.post(
         return;
       }
 
+      // Fetch the page access token up front: it is stored with the mapping so lead
+      // sync survives the 60-day user token, and reused for webhook subscription.
+      let pageAccessToken: string | undefined;
+      try {
+        const connection = await getFacebookConnection(workspaceId, userId);
+        if (connection && connection.access_token) {
+          const pages = await getFacebookPages(connection.access_token);
+          pageAccessToken = pages.find((p) => p.id === pageId)?.access_token;
+        }
+      } catch (tokenError: any) {
+        console.warn('[Facebook] Unable to resolve page access token during mapping save:', tokenError?.message);
+      }
+
       const mapping = await saveFacebookFormMapping(
         workspaceId,
         userId,
         pageId,
         formId,
         mapping_config,
-        formName
+        formName,
+        pageAccessToken
       );
 
       // Automatically subscribe to webhooks for real-time lead sync
       let webhookSubscribed = false;
       let webhookSubscriptionError: string | undefined;
       try {
-        const connection = await getFacebookConnection(workspaceId, userId);
-        if (connection && connection.access_token) {
-          const pages = await getFacebookPages(connection.access_token);
-          const page = pages.find((p) => p.id === pageId);
-          
-          if (page && page.access_token) {
+        if (pageAccessToken) {
+          const verifyToken = getFacebookVerifyToken();
+          if (!verifyToken) {
+            webhookSubscriptionError = 'FACEBOOK_VERIFY_TOKEN is not configured';
+          } else {
             const webhookUrl = getFacebookWebhookUrl(req);
-            const verifyToken = process.env.FACEBOOK_VERIFY_TOKEN || 'dev-verify-token-change-me';
-            
             const subscriptionResult = await subscribePageToWebhooks(
               pageId,
-              page.access_token,
+              pageAccessToken,
               webhookUrl,
               verifyToken
             );
@@ -775,11 +780,9 @@ router.post(
                 `[Facebook] Failed to auto-subscribe page ${pageId}: ${subscriptionResult.error}`
               );
             }
-          } else {
-            webhookSubscriptionError = 'Facebook page access token is unavailable';
           }
         } else {
-          webhookSubscriptionError = 'Facebook connection is unavailable';
+          webhookSubscriptionError = 'Facebook page access token is unavailable';
         }
       } catch (webhookError: any) {
         // Log but don't fail the mapping save if webhook subscription fails
@@ -790,7 +793,7 @@ router.post(
 
       res.json({
         status: 'success',
-        data: mapping,
+        data: sanitizeFormMappingForResponse(mapping),
         webhookSubscribed,
         ...(webhookSubscriptionError ? { webhookSubscriptionError } : {}),
       } as ApiResponse<FacebookFormMapping> & {
@@ -885,34 +888,20 @@ function logFacebookLeadSyncInfo(message: string, context?: Record<string, unkno
 }
 
 function verifyFacebookWebhookSignature(req: Request): boolean {
-  const sigHeader =
-    req.get('x-hub-signature-256') ||
-    req.get('X-Hub-Signature-256') ||
-    req.get('x-hub-signature') ||
-    req.get('X-Hub-Signature');
+  // Only SHA-256 is accepted — the deprecated x-hub-signature (SHA-1) is ignored.
+  const sigHeader = req.get('x-hub-signature-256') || req.get('X-Hub-Signature-256');
 
-  if (!sigHeader) return false;
+  if (!sigHeader || !sigHeader.startsWith('sha256=')) return false;
   const appSecret = getFacebookAppSecret();
   if (!appSecret) return false;
 
   const rawBody = (req as any).rawBody as Buffer | undefined;
   if (!rawBody || !Buffer.isBuffer(rawBody)) return false;
 
-  if (sigHeader.startsWith('sha256=')) {
-    const expected = crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex');
-    const provided = sigHeader.slice('sha256='.length);
-    if (expected.length !== provided.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(provided, 'utf8'));
-  }
-
-  if (sigHeader.startsWith('sha1=')) {
-    const expected = crypto.createHmac('sha1', appSecret).update(rawBody).digest('hex');
-    const provided = sigHeader.slice('sha1='.length);
-    if (expected.length !== provided.length) return false;
-    return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(provided, 'utf8'));
-  }
-
-  return false;
+  const expected = crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex');
+  const provided = sigHeader.slice('sha256='.length);
+  if (expected.length !== provided.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(provided, 'utf8'));
 }
 
 /**
@@ -931,7 +920,14 @@ router.get('/webhook', async (req: Request, res: Response): Promise<void> => {
       return;
     }
 
-    if (mode === 'subscribe' && token === verifyToken) {
+    const tokenOk = (() => {
+      if (!verifyToken || !token) return false;
+      const a = Buffer.from(String(token), 'utf8');
+      const b = Buffer.from(verifyToken, 'utf8');
+      return a.length === b.length && crypto.timingSafeEqual(a, b);
+    })();
+
+    if (mode === 'subscribe' && tokenOk) {
       console.log('[Facebook Webhook] Verification successful');
       res.status(200).send(challenge);
     } else {
@@ -954,26 +950,23 @@ router.post('/webhook', async (req: Request, res: Response): Promise<void> => {
       object: req.body?.object || 'unknown',
       entries: rawEntries,
       hasSignature256: Boolean(req.get('x-hub-signature-256') || req.get('X-Hub-Signature-256')),
-      hasSignature1: Boolean(req.get('x-hub-signature') || req.get('X-Hub-Signature')),
     });
 
-    if (isProduction()) {
-      if (!getFacebookAppSecret()) {
-        console.error('[Facebook Webhook] Rejecting webhook: FACEBOOK_APP_SECRET missing in production');
-        res.status(500).json({ status: 'error', error: 'Facebook app secret not configured' });
-        return;
-      }
+    const appSecret = getFacebookAppSecret();
+    if (appSecret) {
+      // Whenever an app secret is configured a valid SHA-256 signature is required,
+      // in every environment.
       if (!verifyFacebookWebhookSignature(req)) {
-        console.warn('[Facebook Webhook] Rejecting webhook: invalid signature (production mode)');
+        console.warn('[Facebook Webhook] Rejecting webhook: missing or invalid signature');
         res.status(401).json({ status: 'error', error: 'Invalid signature' });
         return;
       }
-    } else if (getFacebookAppSecret() && req.get('x-hub-signature-256')) {
-      if (!verifyFacebookWebhookSignature(req)) {
-        console.warn('[Facebook Webhook] Rejecting webhook: invalid signature (dev signature present)');
-        res.status(401).json({ status: 'error', error: 'Invalid signature' });
-        return;
-      }
+    } else if (isProduction()) {
+      console.error('[Facebook Webhook] Rejecting webhook: FACEBOOK_APP_SECRET missing in production');
+      res.status(500).json({ status: 'error', error: 'Facebook app secret not configured' });
+      return;
+    } else {
+      console.warn('[Facebook Webhook] Processing unsigned webhook (dev mode, FACEBOOK_APP_SECRET unset)');
     }
 
     const body = req.body;

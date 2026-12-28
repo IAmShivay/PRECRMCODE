@@ -1,11 +1,14 @@
+import crypto from 'crypto';
 import { emitAutomationEvent } from '../automations/engine.js';
 import {
   leadsApi,
   dealsApi,
+  dealStageHistoryApi,
   leadActivitiesApi,
   customFieldsApi,
   customFieldValuesApi,
   notificationsApi,
+  webhookLogsApi,
 } from '../api.js';
 import {
   DEAL_STATUS,
@@ -39,11 +42,24 @@ import type {
   McpToolExecutionContext,
 } from '../../types/index.js';
 import { createDealRecord, parseDealFromLog } from '../deals.js';
-import { getDealStageConfigurationForPipeline } from '../dealStages.js';
+import { getDealStageConfigurationForPipeline, isWonStage } from '../dealStages.js';
 import { verifyEmail } from '../emailVerifier.js';
 import { enqueueWhatsAppMessage } from '../whatsapp.js';
 import { getWorkspaceAccess } from '../workspacePermissions.js';
-import { canViewDeal } from '../../types/permissions.js';
+import {
+  canEditDeal,
+  canEditLead,
+  canReplyConversations,
+  canViewDeal,
+  canViewLead,
+  hasPipelineAccess,
+} from '../../types/permissions.js';
+import {
+  DEAL_DOCUMENT_STATUS,
+  normalizeDocumentKind,
+  parseDealDocumentRow,
+  parseDealDocuments,
+} from '../documents.js';
 import { getCustomersForWorkspace } from '../customers.js';
 import { listAssociationsForDeal } from '../dealAssociations.js';
 import { checkMcpRateLimit } from './rateLimiter.js';
@@ -58,6 +74,29 @@ function sanitizePositiveInt(val: unknown): number | null {
   const n = Number(val);
   if (!Number.isSafeInteger(n) || n <= 0) return null;
   return n;
+}
+
+async function listDealDocuments(workspaceId: number, dealId: number, legacyPayload?: unknown) {
+  const response = (await webhookLogsApi.getWebhookLogs({
+    workspace_id: workspaceId,
+    lead_id: dealId,
+    status: DEAL_DOCUMENT_STATUS,
+    limit: 10000,
+    bypassCache: true,
+  }).catch(() => ({ status: 'error', data: [] }))) as ApiResponse<any>;
+  const rows = Array.isArray(response?.data) ? response.data : response?.data ? [response.data] : [];
+  const fromRows = rows
+    .filter(
+      (row: any) =>
+        Number(row?.workspace_id) === workspaceId &&
+        String(row?.status || '') === DEAL_DOCUMENT_STATUS &&
+        Number(row?.lead_id) === dealId
+    )
+    .map((row: any) => parseDealDocumentRow(row))
+    .filter((doc): doc is NonNullable<typeof doc> => !!doc);
+  const legacy = parseDealDocuments(legacyPayload);
+  const seen = new Set(fromRows.map((doc) => doc.id));
+  return [...fromRows, ...legacy.filter((doc) => !seen.has(doc.id))];
 }
 
 export const crmToolDefinitions: McpToolDefinition[] = [
@@ -76,14 +115,28 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       },
     },
     execute: async (context: McpToolExecutionContext, params: any) => {
+      const access = await getWorkspaceAccess(context.user_id, context.workspace_id);
+      if (!access.hasAccess) throw new Error('Access denied to workspace');
       const limit = Math.min(Math.max(Number(params?.limit || 10), 1), 50);
-      const res = await leadsApi.getLeads({
-        workspace_id: context.workspace_id,
-        status_id: sanitizePositiveInt(params?.status_id) || undefined,
-        limit,
-      });
-      if (res.status !== 'success' || !Array.isArray(res.data)) return { leads: [] };
-      let leads = res.data.filter((lead: Lead) => Number(lead.workspace_id) === context.workspace_id);
+      const hasInMemoryFilter = Boolean(params?.email || params?.phone || params?.query);
+      const statusId = sanitizePositiveInt(params?.status_id) || undefined;
+      let raw: Lead[] = [];
+      if (hasInMemoryFilter) {
+        // Substring filters can't run server-side — page through leads so
+        // matches beyond the first page are still found (cap: 5k scanned).
+        for (let page = 1; page <= 10; page++) {
+          const res = await leadsApi.getLeads({ workspace_id: context.workspace_id, status_id: statusId, page, limit: 500 });
+          if (res.status !== 'success' || !Array.isArray(res.data) || res.data.length === 0) break;
+          raw.push(...(res.data as Lead[]));
+          if (res.data.length < 500) break;
+        }
+      } else {
+        const res = await leadsApi.getLeads({ workspace_id: context.workspace_id, status_id: statusId, limit });
+        if (res.status === 'success' && Array.isArray(res.data)) raw = res.data as Lead[];
+      }
+      let leads = raw
+        .filter((lead: Lead) => Number(lead.workspace_id) === context.workspace_id)
+        .filter((lead: Lead) => canViewLead(access, lead.user_id));
       if (params?.email) {
         const emailFilter = sanitizeStr(params.email, 100).toLowerCase();
         leads = leads.filter((lead) => String(lead.email || '').toLowerCase().includes(emailFilter));
@@ -128,9 +181,12 @@ export const crmToolDefinitions: McpToolDefinition[] = [
     execute: async (context: McpToolExecutionContext, params: any) => {
       const leadId = sanitizePositiveInt(params?.lead_id);
       if (!leadId) throw new Error('Valid lead_id is required');
+      const access = await getWorkspaceAccess(context.user_id, context.workspace_id);
+      if (!access.hasAccess) throw new Error('Access denied to workspace');
       const leadRes = await leadsApi.getLeadById(leadId);
       const lead = Array.isArray(leadRes.data) ? leadRes.data[0] : leadRes.data;
       if (!lead || Number(lead.workspace_id) !== context.workspace_id) throw new Error('Lead not found in this workspace');
+      if (!canViewLead(access, lead.user_id)) throw new Error('Insufficient permissions to view this lead');
       const [customValuesRes, activitiesRes] = await Promise.all([
         customFieldValuesApi.getCustomFieldValues(leadId).catch(() => ({ data: [] })),
         leadActivitiesApi.getActivities(leadId).catch(() => ({ data: [] })),
@@ -214,6 +270,7 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       const leadRes = await leadsApi.getLeadById(leadId);
       const lead = Array.isArray(leadRes.data) ? leadRes.data[0] : leadRes.data;
       if (!lead || Number(lead.workspace_id) !== context.workspace_id) throw new Error('Lead not found in this workspace');
+      if (!canEditLead(access, lead.user_id)) throw new Error('Insufficient permissions to update this lead');
       const patch: Record<string, any> = {};
       if (params.name) patch.name = sanitizeStr(params.name, 200);
       if (params.email !== undefined) patch.email = sanitizeStr(params.email, 150).toLowerCase();
@@ -253,6 +310,10 @@ export const crmToolDefinitions: McpToolDefinition[] = [
         .filter((log) => Number(log?.workspace_id) === context.workspace_id && String(log?.status || '') === DEAL_STATUS)
         .map(parseDealFromLog)
         .filter((deal) => canViewDeal(access, deal.owner_id, deal.pipeline_slug || DEFAULT_PIPELINE_SLUG));
+      if (params?.pipeline_slug) {
+        const pipelineFilter = sanitizeStr(params.pipeline_slug, 50);
+        deals = deals.filter((d) => (d.pipeline_slug || DEFAULT_PIPELINE_SLUG) === pipelineFilter);
+      }
       if (params?.stage) {
         const stageStr = sanitizeStr(params.stage, 50).toLowerCase();
         deals = deals.filter((d) => String(d.stage).toLowerCase() === stageStr);
@@ -375,10 +436,14 @@ export const crmToolDefinitions: McpToolDefinition[] = [
         throw new Error('Deal value must be a valid non-negative number <= 1,000,000,000');
       }
       const pipelineSlug = sanitizeStr(params?.pipeline_slug, 50) || DEFAULT_PIPELINE_SLUG;
+      if (!hasPipelineAccess(access, pipelineSlug)) {
+        throw new Error('Access denied to this pipeline');
+      }
       const { stages } = await getDealStageConfigurationForPipeline(context.workspace_id, pipelineSlug);
       const result = await createDealRecord({
         workspaceId: context.workspace_id,
         name,
+        ownerId: context.user_id,
         value: val,
         contact: sanitizeStr(params.contact, 150) || undefined,
         stage: sanitizeStr(params.stage, 50) || DEFAULT_DEAL_STAGE_SLUG,
@@ -401,6 +466,7 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       properties: {
         deal_id: { type: 'number', description: 'ID of the deal to move' },
         target_stage: { type: 'string', description: 'Slug of the destination stage' },
+        confirm: { type: 'boolean', description: 'Must be true to execute this high-risk action over the MCP endpoint' },
       },
       required: ['deal_id', 'target_stage'],
     },
@@ -419,19 +485,59 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       }
       const deal = parseDealFromLog(existingLog);
       const pipelineSlug = deal.pipeline_slug || DEFAULT_PIPELINE_SLUG;
-      const { stages } = await getDealStageConfigurationForPipeline(context.workspace_id, pipelineSlug);
+      if (!canEditDeal(access, deal.owner_id, pipelineSlug)) {
+        throw new Error('Insufficient permissions to move this deal');
+      }
+      const { stages, required_documents } = await getDealStageConfigurationForPipeline(context.workspace_id, pipelineSlug);
       const matchedStage = stages.find((s) => s.slug === targetStage);
       if (!matchedStage) throw new Error(`Target stage '${targetStage}' is invalid for pipeline '${pipelineSlug}'`);
       const payload = typeof existingLog.payload === 'string' ? JSON.parse(existingLog.payload) : (existingLog.payload || {});
-      payload.stage = targetStage;
-      payload.updated_at = new Date().toISOString();
-      if (matchedStage.counts_as_conversion && !payload.won_at) {
-        payload.won_at = payload.updated_at;
+      if (matchedStage.counts_as_conversion) {
+        const requiredKinds = (required_documents || []).map(normalizeDocumentKind).filter(Boolean);
+        if (requiredKinds.length > 0) {
+          const attachedKinds = new Set(
+            (await listDealDocuments(context.workspace_id, dealId, payload)).map((doc) => normalizeDocumentKind(doc.kind))
+          );
+          const missing = requiredKinds.filter((kind) => !attachedKinds.has(kind));
+          if (missing.length > 0) {
+            throw new Error(`Required documents missing for this stage: ${missing.join(', ')}`);
+          }
+        }
       }
+      const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+      payload.stage = targetStage;
+      payload.updated_at = now;
+      payload.won_at = isWonStage(stages, targetStage)
+        ? isWonStage(stages, deal.stage)
+          ? payload.won_at || deal.updated_at || deal.created_at || now
+          : now
+        : undefined;
+      payload.converted_at = matchedStage.counts_as_conversion
+        ? payload.converted_at || payload.won_at || deal.updated_at || deal.created_at || now
+        : undefined;
       const updateRes = await dealsApi.updateDeal(dealId, {
         payload: JSON.stringify(payload),
       });
       if (updateRes.status === 'success' && deal.stage !== targetStage) {
+        const nowHistory = new Date().toISOString().slice(0, 19).replace('T', ' ');
+        await dealStageHistoryApi
+          .createStageHistory({
+            workspace_id: context.workspace_id,
+            lead_id: dealId,
+            source: 'deal_stage_history',
+            event_id: `deal_hist_${crypto.randomUUID().replace(/-/g, '')}`,
+            payload: JSON.stringify({
+              deal_id: dealId,
+              user_id: context.user_id || null,
+              old_stage: String(deal.stage || ''),
+              new_stage: targetStage,
+              created_at: nowHistory,
+              via: 'mcp',
+            }),
+            status: 'deal_stage_history',
+            created_at: nowHistory,
+          })
+          .catch(() => undefined);
         emitAutomationEvent({
           workspaceId: context.workspace_id,
           type: 'deal_moved',
@@ -461,7 +567,9 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       },
       required: ['email'],
     },
-    execute: async (_context: McpToolExecutionContext, params: any) => {
+    execute: async (context: McpToolExecutionContext, params: any) => {
+      const access = await getWorkspaceAccess(context.user_id, context.workspace_id);
+      if (!access.hasAccess) throw new Error('Access denied to workspace');
       const email = sanitizeStr(params?.email, 150).toLowerCase();
       if (!email || !email.includes('@')) throw new Error('Valid email address is required');
       const result = await verifyEmail(email, 'quick');
@@ -483,12 +591,13 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       properties: {
         phone: { type: 'string', description: 'Recipient phone number with country code' },
         lead_id: { type: 'number', description: 'Optional associated lead ID' },
+        confirm: { type: 'boolean', description: 'Must be true to execute this high-risk action over the MCP endpoint' },
       },
       required: ['phone'],
     },
     execute: async (context: McpToolExecutionContext, params: any) => {
       const access = await getWorkspaceAccess(context.user_id, context.workspace_id);
-      if (!access.hasAccess || access.permissions.conversations === 'none') {
+      if (!canReplyConversations(access)) {
         throw new Error('Insufficient permissions to send WhatsApp messages');
       }
       const phone = sanitizeStr(params?.phone, 30).replace(/[^0-9+]/g, '');
@@ -524,9 +633,12 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       const leadId = sanitizePositiveInt(params?.lead_id);
       const title = sanitizeStr(params?.title, 200);
       if (!leadId || !title) throw new Error('lead_id and title are required');
+      const access = await getWorkspaceAccess(context.user_id, context.workspace_id);
+      if (!access.hasAccess) throw new Error('Access denied to workspace');
       const leadRes = await leadsApi.getLeadById(leadId);
       const lead = Array.isArray(leadRes.data) ? leadRes.data[0] : leadRes.data;
       if (!lead || Number(lead.workspace_id) !== context.workspace_id) throw new Error('Lead not found in this workspace');
+      if (!canViewLead(access, lead.user_id)) throw new Error('Insufficient permissions to log activity for this lead');
       const actRes = await leadActivitiesApi.createActivity({
         lead_id: leadId,
         workspace_id: context.workspace_id,
@@ -624,6 +736,10 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       if (!dealLog || Number(dealLog.workspace_id) !== context.workspace_id) {
         throw new Error('Deal not found in this workspace');
       }
+      const dealForAccess = parseDealFromLog(dealLog);
+      if (!canViewDeal(access, dealForAccess.owner_id, dealForAccess.pipeline_slug || DEFAULT_PIPELINE_SLUG)) {
+        throw new Error('Insufficient permissions to view this deal');
+      }
       const associations = await listAssociationsForDeal(context.workspace_id, dealId);
       return {
         deal_id: dealId,
@@ -697,6 +813,8 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       },
     },
     execute: async (context: McpToolExecutionContext, params: any) => {
+      const access = await getWorkspaceAccess(context.user_id, context.workspace_id);
+      if (!access.hasAccess) throw new Error('Access denied to workspace');
       const limit = Math.min(Math.max(Number(params?.limit || 15), 1), 50);
       const res = await notificationsApi.getNotifications({
         workspace_id: context.workspace_id,
@@ -717,6 +835,10 @@ export const crmToolDefinitions: McpToolDefinition[] = [
     },
   },
 ];
+
+export function getCrmToolSecurityLevel(name: string): string | undefined {
+  return crmToolDefinitions.find((t) => t.name === name)?.security_level;
+}
 
 export async function executeCrmTool(
   context: McpToolExecutionContext,

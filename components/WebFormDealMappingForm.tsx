@@ -97,7 +97,7 @@ export default function WebFormDealMappingForm({
             user_id: Number(row.user_id),
             name: String(row.user_name || row.name || row.user_email || '').trim(),
           }))
-          .sort((a, b) => a.name.localeCompare(b.name)),
+          .sort((a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name)),
       );
     } catch {
       setMembers([]);

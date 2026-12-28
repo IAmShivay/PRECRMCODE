@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { whatsAppSignupRequest } from '../lib/api-client';
 
 interface SignupSettings { configured: boolean; app_id: string; config_id: string; version: string; state?: string; }
-interface SignupAssets { waba_id: string; phone_number_id: string; }
+interface SignupAssets { waba_id: string; phone_number_id?: string; }
 interface FacebookSdk {
   init(options: { appId: string; version: string; autoLogAppEvents: boolean; xfbml: boolean }): void;
   login(callback: (response: { authResponse?: { code?: string } }) => void, options: Record<string, unknown>): void;
@@ -54,8 +54,17 @@ export default function WhatsAppConnectButton({ workspaceId, onConnected }: { wo
       try {
         const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
         if (data?.type !== 'WA_EMBEDDED_SIGNUP') return;
-        if (data.event === 'FINISH' && /^\d+$/.test(data.data?.waba_id) && /^\d+$/.test(data.data?.phone_number_id)) {
-          attempt.current.assets = { waba_id: data.data.waba_id, phone_number_id: data.data.phone_number_id };
+        // FINISH returns waba+phone; FINISH_ONLY_WABA and
+        // FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING return only a waba_id — the
+        // server resolves the account's phone number for those.
+        if (
+          ['FINISH', 'FINISH_ONLY_WABA', 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING'].includes(data.event) &&
+          /^\d+$/.test(data.data?.waba_id)
+        ) {
+          attempt.current.assets = {
+            waba_id: data.data.waba_id,
+            ...(/^\d+$/.test(data.data?.phone_number_id) ? { phone_number_id: data.data.phone_number_id } : {}),
+          };
           submit.current();
         } else if (data.event === 'CANCEL' || data.event === 'ERROR') {
           attempt.current = null; setBusy(false); setError('WhatsApp setup was not completed. You can try again.');

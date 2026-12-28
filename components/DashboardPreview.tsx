@@ -99,7 +99,7 @@ export default function DashboardPreview() {
             {/* CRM Body */}
             <div className="p-6 flex-1 flex flex-col bg-[#FDFDFD]">
               {/* Stat metrics - Styled exactly like the dashboard stats inside */}
-              <div className="grid grid-cols-3 gap-4 mb-6">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
                 <div className="bg-white p-5 rounded-2xl border border-gray-100 shadow-sm">
                   <div className="text-xs font-semibold text-gray-400 uppercase">Total Leads</div>
                   <div className="text-xl md:text-2xl font-extrabold text-black mt-1">428</div>
@@ -115,7 +115,7 @@ export default function DashboardPreview() {
               </div>
 
               {/* Kanban Pipelines */}
-              <div className="grid grid-cols-3 gap-4 flex-1">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 flex-1">
                 {/* Pipeline 1: Inbound Capture */}
                 <div className="bg-gray-50/50 rounded-xl p-3 flex flex-col min-h-[300px] border border-gray-100">
                   <div className="flex justify-between items-center mb-3">

@@ -16,6 +16,7 @@ import {
 import {
   getWhatsAppConfigMasked,
   upsertWhatsAppConfig,
+  disconnectWhatsAppConfig,
   getWhatsAppTriggerConfig,
   upsertWhatsAppTriggerConfig,
   getAllWhatsAppTemplates,
@@ -179,6 +180,23 @@ router.put(
       const workspaceId = parseWorkspaceId(req);
       const config = await upsertWhatsAppConfig(workspaceId, req.body);
       res.json({ status: 'success', data: config });
+    } catch (error) {
+      res.status(500).json({ status: 'error', message: (error as Error).message });
+    }
+  }
+);
+
+router.post(
+  '/:workspaceId/config/disconnect',
+  authMiddleware,
+  workspaceAuthMiddleware,
+  conversationAccess('view'),
+  adminOnlyMiddleware,
+  async (req: AuthenticatedRequest, res: Response<ApiResponse>): Promise<void> => {
+    try {
+      const workspaceId = parseWorkspaceId(req);
+      await disconnectWhatsAppConfig(workspaceId);
+      res.json({ status: 'success', data: { disconnected: true } });
     } catch (error) {
       res.status(500).json({ status: 'error', message: (error as Error).message });
     }

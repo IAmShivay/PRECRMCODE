@@ -10,10 +10,10 @@ const Navbar: React.FC<NavbarProps> = ({ scrolled }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
 
   const navLinks = [
-    { name: 'Features', href: '#product' },
-    { name: 'WhatsApp Automation', href: '#whatsapp-automation' },
-    { name: 'Integrations', href: '#solutions' },
-    { name: 'Pricing', href: '#pricing' }
+    { name: 'Features', href: '/#product' },
+    { name: 'WhatsApp Automation', href: '/#whatsapp-automation' },
+    { name: 'Integrations', href: '/#integrations' },
+    { name: 'Pricing', href: '/#pricing' }
   ];
 
   return (

@@ -1,5 +1,6 @@
 import { Router, Response } from 'express';
 import { authMiddleware } from '../middleware/auth.js';
+import { aiChatRateLimiter } from '../middleware/rateLimiter.js';
 import { getWorkspaceAccess } from '../services/workspacePermissions.js';
 import { validate, aiChatSchema, aiConfirmActionSchema } from '../utils/validation.js';
 import { crmToolDefinitions } from '../services/mcp/toolRegistry.js';
@@ -23,6 +24,7 @@ router.get('/tools', authMiddleware, async (_req: AuthenticatedRequest, res: Res
 router.post(
   '/chat',
   authMiddleware,
+  aiChatRateLimiter,
   validate(aiChatSchema),
   async (req: AuthenticatedRequest<{}, {}, { workspace_id: number; message: string; history?: any[] }>, res: Response): Promise<void> => {
     const userId = Number(req.user?.id || 0);

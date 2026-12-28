@@ -269,10 +269,7 @@ function WhatsAppWorkspace() {
           : testMode === 'plain_text'
             ? 'Accepted by Meta'
             : 'Production test accepted';
-      addToast('success', `${successLabel}${idNote}. Check WhatsApp on ${testPhone.trim()}.`);
-      if (result.message) {
-        addToast('warning', result.message);
-      }
+      addToast('success', `${successLabel}${idNote}. Check WhatsApp on ${testPhone.trim()}.${result.message ? ` ${result.message}` : ''}`);
     } catch (err: unknown) {
       addToast('error', (err as Error)?.message || 'Test send failed');
     } finally {

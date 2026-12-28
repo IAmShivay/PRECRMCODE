@@ -97,8 +97,8 @@ export function applyCustomerProfiles(
     const orderItems = profileItems(profile.order_items);
     return {
       ...customer,
-      email: Object.hasOwn(profile, 'email') ? text(profile.email) : customer.email,
-      phone: Object.hasOwn(profile, 'phone') ? text(profile.phone) : customer.phone,
+      email: Object.hasOwn(profile, 'email') && text(profile.email) ? text(profile.email) : customer.email,
+      phone: Object.hasOwn(profile, 'phone') && text(profile.phone) ? text(profile.phone) : customer.phone,
       address: text(profile.address),
       custom_fields: profileFields(profile.custom_fields),
       orders: customer.orders.map((order) => ({ ...order, items: orderItems[String(order.deal_id)] || [] })),
@@ -286,10 +286,13 @@ export async function updateCustomerProfile(
     .sort((a, b) => Number(b.id || 0) - Number(a.id || 0))[0];
   const previousPayload = profilePayload(existing || {}, workspaceId);
   const now = new Date().toISOString().slice(0, 19).replace('T', ' ');
+  const emailOverride = text(update.email);
+  const phoneOverride = text(update.phone);
   const payload = {
     customer_id: customerId,
-    ...(update.email !== undefined ? { email: update.email } : {}),
-    ...(update.phone !== undefined ? { phone: update.phone } : {}),
+    // Empty overrides are treated as removals so reads fall back to the lead's base value.
+    ...(emailOverride ? { email: emailOverride } : {}),
+    ...(phoneOverride ? { phone: phoneOverride } : {}),
     address: update.address,
     custom_fields: update.custom_fields,
     order_items: { ...profileItems(previousPayload?.order_items), ...update.order_items },

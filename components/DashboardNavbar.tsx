@@ -41,16 +41,18 @@ const DashboardNavbar: React.FC<DashboardNavbarProps> = ({ onToggleSidebar, onTo
     <nav className="bg-white border-b border-gray-200 fixed top-0 left-0 right-0 z-50 h-16">
       <div className={`h-full flex justify-between items-center transition-all ${collapsed ? 'pl-3 pr-4 sm:pr-6' : 'px-4 sm:px-6'}`}>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={onToggleSidebar}
-            className="md:hidden mr-1 inline-flex items-center justify-center p-2 rounded-md text-gray-600 hover:text-gray-900 hover:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-gray-900"
-          >
-            <span className="sr-only">Open sidebar</span>
-            <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h10" />
-            </svg>
-          </button>
+          {onToggleSidebar && (
+            <button
+              type="button"
+              onClick={onToggleSidebar}
+              className="md:hidden mr-1 inline-flex items-center justify-center p-2 rounded-md text-gray-600 hover:text-gray-900 hover:bg-gray-100 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-gray-900"
+            >
+              <span className="sr-only">Open sidebar</span>
+              <svg className="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 6h16M4 12h16M4 18h10" />
+              </svg>
+            </button>
+          )}
           {collapsed ? (
             <button
               type="button"
@@ -101,6 +103,9 @@ const DashboardNavbar: React.FC<DashboardNavbarProps> = ({ onToggleSidebar, onTo
           <div className="relative" ref={dropdownRef}>
             <button
               onClick={() => setIsDropdownOpen(!isDropdownOpen)}
+              aria-label="Account menu"
+              aria-haspopup="menu"
+              aria-expanded={isDropdownOpen}
               className="flex items-center space-x-2 focus:outline-none"
             >
               <div className="w-8 h-8 bg-black rounded-full flex items-center justify-center text-white font-medium text-sm">
@@ -109,7 +114,7 @@ const DashboardNavbar: React.FC<DashboardNavbarProps> = ({ onToggleSidebar, onTo
               <ChevronDownIcon className="w-4 h-4 text-gray-400" />
             </button>
             {isDropdownOpen && (
-              <div className="absolute right-0 mt-2 w-72 bg-white rounded-lg shadow-xl border border-gray-100 py-2 z-50">
+              <div role="menu" className="absolute right-0 mt-2 w-72 bg-white rounded-lg shadow-xl border border-gray-100 py-2 z-50">
                 <div>
                   <div className="px-3 py-1.5 text-xs font-semibold text-gray-500 uppercase tracking-wider">
                     Options

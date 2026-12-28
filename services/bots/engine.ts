@@ -1,7 +1,6 @@
 import { botRunsApi } from '../api.js';
 import { ANY_STAGE, TRIGGER_EVENTS, type AutomationEvent } from '../automations/constants.js';
 import {
-  BOT_ENTITY_TYPES,
   BOT_RUN_STATUS,
   DEPTH_VAR,
   MAX_BOT_DEPTH,
@@ -57,9 +56,12 @@ export async function createBotRun(params: {
   return createdIdOf(created);
 }
 
-/** Fire-and-forget: launches every bot whose trigger matches a deal event. Never throws. */
+/** Fire-and-forget: launches every bot whose trigger matches a deal/lead event. Never throws. */
 export function maybeLaunchBotsForEvent(event: AutomationEvent): void {
-  if (!event.workspaceId || !event.dealId || (event.depth || 0) > MAX_BOT_DEPTH) return;
+  const isLeadEvent = event.type === 'lead_created';
+  const entityId = isLeadEvent ? Number(event.leadId) : Number(event.dealId);
+  const entityType: BotEntityType = isLeadEvent ? 'lead' : 'deal';
+  if (!event.workspaceId || !entityId || (event.depth || 0) > MAX_BOT_DEPTH) return;
   void (async () => {
     try {
       const bots = (await listWorkspaceBots(event.workspaceId)).filter((bot) => matches(bot, event));
@@ -69,8 +71,8 @@ export function maybeLaunchBotsForEvent(event: AutomationEvent): void {
           createBotRun({
             workspaceId: event.workspaceId,
             botId: bot.id,
-            entityType: BOT_ENTITY_TYPES[0],
-            entityId: event.dealId as number,
+            entityType,
+            entityId,
             depth: event.depth || 0,
           })
         )

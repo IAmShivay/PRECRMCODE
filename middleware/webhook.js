@@ -81,62 +81,117 @@ function isDuplicateWithinWindow(lead) {
   return (Date.now() - createdAt.getTime()) <= DEDUP_WINDOW_MS;
 }
 
-async function getCustomSourceRegistryEntry(workspaceId, sourceId) {
-  const response = await webhookLogsApi.getWebhookLogs({
-    workspace_id: workspaceId,
-    status: 'source_registry',
-    event_id: sourceId,
-    cache: 'no-store',
-  });
-
-  if (response?.status !== 'success') {
-    throw new Error('Failed to load webhook source configuration');
-  }
-
-  if (Array.isArray(response.data) && response.data.length > 0) {
-    return response.data[0];
-  }
-
-  return null;
-}
+const SOURCE_REGISTRY_PAGE_SIZE = 200;
+const SOURCE_REGISTRY_MAX_PAGES = 50;
 
 async function getWorkspaceSourceRegistryEntries(workspaceId) {
-  const response = await webhookLogsApi.getWebhookLogs({
-    workspace_id: workspaceId,
-    status: 'source_registry',
-    limit: 200,
-    cache: 'no-store',
-  });
+  const entries = [];
+  for (let page = 1; page <= SOURCE_REGISTRY_MAX_PAGES; page++) {
+    const response = await webhookLogsApi.getWebhookLogs({
+      workspace_id: workspaceId,
+      status: 'source_registry',
+      page,
+      limit: SOURCE_REGISTRY_PAGE_SIZE,
+      cache: 'no-store',
+    });
 
-  if (response?.status !== 'success') {
-    throw new Error('Failed to load workspace webhook sources');
-  }
-
-  return Array.isArray(response.data) ? response.data : [];
-}
-
-function isSourceActive(entry) {
-  if (!entry?.payload) return true;
-  try {
-    const payload = typeof entry.payload === 'string' ? JSON.parse(entry.payload) : entry.payload;
-    if (payload?.config?.isActive === false || payload?.isActive === false) {
-      return false;
+    if (response?.status !== 'success') {
+      throw new Error('Failed to load workspace webhook sources');
     }
-    return true;
-  } catch {
-    return true;
+
+    const rows = Array.isArray(response.data) ? response.data : response.data ? [response.data] : [];
+    entries.push(...rows);
+
+    const hasMore =
+      response.metadata?.hasMore === true || rows.length === SOURCE_REGISTRY_PAGE_SIZE;
+    if (!hasMore) return entries;
   }
+
+  // Fail closed instead of silently ignoring sources beyond the verification window.
+  throw new Error('Workspace webhook source registry is too large to verify');
 }
 
-function readWebhookSecret(entry) {
-  if (!entry?.payload) return null;
-  try {
-    const payload = typeof entry.payload === 'string' ? JSON.parse(entry.payload) : entry.payload;
-    const secret = String(payload?.webhookSecret || '').trim();
-    return secret ? secret : null;
-  } catch {
-    return null;
+function parseSourcePayload(entry) {
+  if (!entry || typeof entry !== 'object') return null;
+  let payload = entry.payload;
+  if (typeof payload === 'string') {
+    if (!payload.trim()) return null;
+    try {
+      payload = JSON.parse(payload);
+    } catch {
+      return null;
+    }
   }
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  return payload;
+}
+
+function resolveRegistryEntries(entries) {
+  const resolved = [];
+  for (const entry of entries) {
+    const payload = parseSourcePayload(entry);
+    // A corrupt or missing payload is treated as unverifiable, not as an active
+    // secretless source. Returning null makes the request fail closed.
+    if (!payload) return null;
+    resolved.push({ entry, payload });
+  }
+  return resolved;
+}
+
+function isParsedSourceActive(payload) {
+  return !(payload?.config?.isActive === false || payload?.isActive === false);
+}
+
+function parsedWebhookSecret(payload) {
+  const secret = typeof payload?.webhookSecret === 'string' ? payload.webhookSecret.trim() : '';
+  return secret || null;
+}
+
+const toSourceKey = (value) => String(value || '').trim().toLowerCase();
+const toSourceSlug = (value) =>
+  String(value || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+
+function matchRegistryEntry(resolvedEntries, incomingSource, sourceId, incomingNormalized) {
+  if (sourceId) {
+    const byId = resolvedEntries.filter(
+      ({ entry }) => String(entry.event_id || '') === String(sourceId)
+    );
+    if (byId.length > 1) return { ambiguous: true };
+    if (byId.length === 1) return { match: byId[0] };
+  }
+
+  const incomingKey = toSourceKey(incomingSource);
+  const incomingSlug = toSourceSlug(incomingSource);
+
+  const tiers = [
+    // Exact name / display name match.
+    ({ entry, payload }) => {
+      if (!incomingKey) return false;
+      const entryKey = toSourceKey(entry.source);
+      const displayKey = toSourceKey(payload?.displayName || '');
+      return entryKey === incomingKey || (Boolean(displayKey) && displayKey === incomingKey);
+    },
+    // Slug match; ambiguous slugs (e.g. "Secret Form" and "Secret-Form") are rejected.
+    ({ entry }) => Boolean(incomingSlug) && toSourceSlug(entry.source) === incomingSlug,
+    // Normalized source type fallback for non-generic values.
+    ({ entry }) =>
+      Boolean(incomingNormalized) &&
+      incomingNormalized !== 'other' &&
+      incomingNormalized !== 'webhook' &&
+      normalizeSourceString(entry.source || '').toLowerCase() === incomingNormalized,
+  ];
+
+  for (const predicate of tiers) {
+    const matches = resolvedEntries.filter(predicate);
+    if (matches.length > 1) return { ambiguous: true };
+    if (matches.length === 1) return { match: matches[0] };
+  }
+
+  return {};
 }
 
 function secretsMatch(provided, expected) {
@@ -260,98 +315,97 @@ export async function webhookMiddleware(req, res, next) {
   let sourceRegistryId = null;
   let mappedByRegistry = null;
   let sourceWebhookSecret = null;
-  let fallbackActiveSecrets = [];
 
   const incomingSource = req.body.source || req.body.source_old || sourceSlug || sourceId || 'webhook';
 
-  if (sourceId && /^src_/i.test(sourceId)) {
-    let entry = null;
-    try {
-      entry = await getCustomSourceRegistryEntry(workspaceId, sourceId);
-    } catch (sourceError) {
-      console.error('[Webhook] Failed to verify source registry entry:', sourceError);
-      return res.status(503).json({
-        status: 'failed',
-        error: 'Unable to verify webhook source configuration',
-      });
-    }
+  let workspaceEntries = [];
+  try {
+    workspaceEntries = await getWorkspaceSourceRegistryEntries(workspaceId);
+  } catch (sourceError) {
+    console.error('[Webhook] Failed to verify workspace sources:', sourceError);
+    return res.status(503).json({
+      status: 'failed',
+      error: 'Unable to verify webhook source configuration',
+    });
+  }
 
-    if (!entry) {
+  const resolvedEntries = resolveRegistryEntries(workspaceEntries);
+  if (!resolvedEntries) {
+    console.error('[Webhook] Workspace source registry contains a corrupt or unreadable entry');
+    return res.status(503).json({
+      status: 'failed',
+      error: 'Unable to verify webhook source configuration',
+    });
+  }
+
+  // Every active workspace secret participates in token enforcement, regardless of
+  // which source (if any) the incoming request names.
+  const activeRegistrySecrets = Array.from(
+    new Set(
+      resolvedEntries
+        .filter(({ payload }) => isParsedSourceActive(payload))
+        .map(({ payload }) => parsedWebhookSecret(payload))
+        .filter(Boolean)
+    )
+  );
+
+  if (sourceId && /^src_/i.test(sourceId)) {
+    const matches = resolvedEntries.filter(
+      ({ entry }) => String(entry.event_id || '') === String(sourceId)
+    );
+
+    if (matches.length === 0) {
       return res.status(404).json({
         status: 'failed',
         error: 'Webhook source not found',
       });
     }
 
-    if (!isSourceActive(entry)) {
+    if (matches.length > 1) {
+      return res.status(400).json({
+        status: 'failed',
+        error: 'Ambiguous webhook source: multiple registry entries share this source ID',
+      });
+    }
+
+    const matched = matches[0];
+    if (!isParsedSourceActive(matched.payload)) {
       return res.status(403).json({
         status: 'failed',
         error: 'This webhook source is disabled',
       });
     }
 
-    mappedByRegistry = { displayName: entry.source };
-    normalizedSource = normalizeSourceString(entry.source || incomingSource);
+    mappedByRegistry = { displayName: matched.entry.source };
+    normalizedSource = normalizeSourceString(matched.entry.source || incomingSource);
     sourceRegistryId = sourceId;
-    sourceWebhookSecret = readWebhookSecret(entry);
+    sourceWebhookSecret = parsedWebhookSecret(matched.payload);
   } else {
-    let workspaceEntries = [];
-    try {
-      workspaceEntries = await getWorkspaceSourceRegistryEntries(workspaceId);
-    } catch (sourceError) {
-      console.error('[Webhook] Failed to verify workspace sources:', sourceError);
-      return res.status(503).json({
+    const { match, ambiguous } = matchRegistryEntry(
+      resolvedEntries,
+      incomingSource,
+      sourceId,
+      normalizeSourceString(incomingSource).toLowerCase()
+    );
+
+    if (ambiguous) {
+      return res.status(400).json({
         status: 'failed',
-        error: 'Unable to verify webhook source configuration',
+        error: 'Ambiguous webhook source: multiple sources match this name. Use the source webhook URL with its unique source ID.',
       });
     }
 
-    const toSourceKey = (value) => String(value || '').trim().toLowerCase();
-    const toSourceSlug = (value) =>
-      String(value || '')
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '_')
-        .replace(/^_+|_+$/g, '');
-    const readDisplayName = (entry) => {
-      if (!entry?.payload) return '';
-      try {
-        const parsed = typeof entry.payload === 'string' ? JSON.parse(entry.payload) : entry.payload;
-        return toSourceKey(parsed?.displayName || '');
-      } catch {
-        return '';
-      }
-    };
-
-    const incomingKey = toSourceKey(incomingSource);
-    const incomingSlug = toSourceSlug(incomingSource);
-    const incomingNormalized = normalizeSourceString(incomingSource).toLowerCase();
-    const matchedEntry =
-      workspaceEntries.find((entry) => Boolean(sourceId && String(entry.event_id || '') === String(sourceId))) ||
-      workspaceEntries.find((entry) => {
-        const entryKey = toSourceKey(entry.source);
-        const entrySlug = toSourceSlug(entry.source);
-        const entryDisplayName = readDisplayName(entry);
-        return Boolean(
-          (incomingKey && (entryKey === incomingKey || (entryDisplayName && entryDisplayName === incomingKey))) ||
-          (incomingSlug && entrySlug && entrySlug === incomingSlug)
-        );
-      }) ||
-      (incomingNormalized && incomingNormalized !== 'other' && incomingNormalized !== 'webhook'
-        ? workspaceEntries.find((entry) => normalizeSourceString(entry.source || '').toLowerCase() === incomingNormalized)
-        : undefined);
-
-    if (matchedEntry) {
-      if (!isSourceActive(matchedEntry)) {
+    if (match) {
+      if (!isParsedSourceActive(match.payload)) {
         return res.status(403).json({
           status: 'failed',
           error: 'This webhook source is disabled',
         });
       }
-      mappedByRegistry = { displayName: matchedEntry.source };
-      normalizedSource = normalizeSourceString(matchedEntry.source || incomingSource);
-      sourceRegistryId = matchedEntry.event_id || sourceId;
-      sourceWebhookSecret = readWebhookSecret(matchedEntry);
+      mappedByRegistry = { displayName: match.entry.source };
+      normalizedSource = normalizeSourceString(match.entry.source || incomingSource);
+      sourceRegistryId = match.entry.event_id || sourceId;
+      sourceWebhookSecret = parsedWebhookSecret(match.payload);
     } else {
       try {
         const registry = new SourceRegistry(workspaceId);
@@ -361,10 +415,6 @@ export async function webhookMiddleware(req, res, next) {
         console.error('[Source Normalization] Warning: Could not normalize source:', sourceError);
         normalizedSource = normalizeSourceString(incomingSource);
       }
-      fallbackActiveSecrets = workspaceEntries
-        .filter((entry) => isSourceActive(entry))
-        .map((entry) => readWebhookSecret(entry))
-        .filter(Boolean);
     }
   }
 
@@ -378,8 +428,8 @@ export async function webhookMiddleware(req, res, next) {
         error: 'Invalid or missing webhook token',
       });
     }
-  } else if (fallbackActiveSecrets.length > 0) {
-    const matchesAny = fallbackActiveSecrets.some((secret) => secretsMatch(providedToken, secret));
+  } else if (activeRegistrySecrets.length > 0) {
+    const matchesAny = activeRegistrySecrets.some((secret) => secretsMatch(providedToken, secret));
     if (!matchesAny) {
       return res.status(401).json({
         status: 'failed',

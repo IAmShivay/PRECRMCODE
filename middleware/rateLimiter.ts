@@ -160,6 +160,16 @@ export const emailVerifyRateLimiter = createRateLimiter({
   message: 'Too many email verification requests. Please wait a minute and try again.',
 });
 
+export const aiChatRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 20,
+  keyGenerator: (req) => {
+    const userId = Number((req as any).user?.id || 0);
+    return `ai_chat:${userId > 0 ? `u${userId}` : getClientIp(req)}`;
+  },
+  message: 'Too many AI chat requests. Please wait a moment and try again.',
+});
+
 export const smtpTestRateLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   max: 5,

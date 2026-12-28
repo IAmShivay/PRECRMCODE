@@ -38,21 +38,21 @@ const Support: React.FC = () => {
     window.location.href = `mailto:hello@scraft.studio?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
     setSubmitting(false);
 
-    addToast('success', 'Your email client has been opened with the support request details.');
+    addToast('success', 'Your email app opened with the message pre-filled. Press send there to reach us.');
   };
 
   const faqs = [
     {
       q: 'How do I link my Facebook Page to Scraft CRM?',
-      a: 'Navigate to Workspace Settings, select "Integrations" and click "Connect Facebook". You will be redirected to grant permissions for Lead Ads retrieval. Once authenticated, select the Pages you wish to fetch leads from.'
+      a: 'Open Integrations > Facebook Lead Ads from the sidebar and click "Connect Facebook". You will be redirected to Meta to grant Lead Ads permissions. Once authenticated, pick the Pages and lead forms you want to sync.'
     },
     {
-      q: 'What is required to trigger WhatsApp welcome messages?',
-      a: 'You need an active Meta WhatsApp Business Account (WABA), a verified phone number ID, and a WhatsApp message template approved by Meta. Once set up, enable the "New Lead Welcome" trigger in your WhatsApp Settings.'
+      q: 'What is required to send WhatsApp messages to leads?',
+      a: 'You need an active Meta WhatsApp Business Account (WABA) and a phone number registered through the WhatsApp integration page. Approved Meta templates are required for outbound template messages; replies within the 24-hour window do not need one.'
     },
     {
       q: 'Where can I find my workspace Webhook endpoint URL?',
-      a: 'Go to Workspace Settings > Webhook Sources. Click "Generate Endpoint" to copy your unique URL. You can forward payloads from Typeform, Webflow, or Zapier directly to this address.'
+      a: 'Open Workspace > Sources (or Webhook) from the sidebar to view or create inbound webhook endpoints. You can forward payloads from Typeform, Webflow, Zapier, or your own forms directly to the generated URL.'
     }
   ];
 
@@ -79,7 +79,7 @@ const Support: React.FC = () => {
             <div className="lg:col-span-2 border border-gray-200 rounded-3xl p-6 bg-white shadow-sm space-y-6">
               <div>
                 <h2 className="text-xl font-bold text-gray-900">Send us a Message</h2>
-                <p className="text-xs text-gray-400 mt-1 font-semibold">Typical response time: Under 12 hours</p>
+                <p className="text-xs text-gray-400 mt-1 font-semibold">This form opens your email app with the message pre-filled — nothing is stored on our servers. Typical response time: under 12 hours.</p>
               </div>
 
               <form onSubmit={handleSubmit} className="space-y-4">
@@ -149,7 +149,7 @@ const Support: React.FC = () => {
                     submitting ? 'opacity-70 cursor-not-allowed' : ''
                   }`}
                 >
-                  {submitting ? 'Creating ticket...' : 'Send Message'}
+                  {submitting ? 'Opening email app...' : 'Send via Email'}
                 </button>
               </form>
             </div>

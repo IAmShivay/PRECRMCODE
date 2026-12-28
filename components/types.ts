@@ -1,7 +1,7 @@
 import type { WorkspaceRole } from '../types/constants.js';
 // API Configuration
-export const API_BASE_URL = 'https://api.nocodebackend.com';
-export const API_INSTANCE = '54182_scraft_crm_database';
+export const API_BASE_URL = (import.meta as any).env?.VITE_NOCODE_API_BASE_URL || 'https://api.nocodebackend.com';
+export const API_INSTANCE = (import.meta as any).env?.VITE_NOCODE_INSTANCE || '54182_scraft_crm_database';
 
 // Import normalized source types
 export type {
@@ -447,6 +447,7 @@ export interface AiChatMessage {
   tool_call_id?: string;
   timestamp?: string;
   actionTicket?: AiActionTicket;
+  actionTickets?: AiActionTicket[];
 }
 
 export interface AiActionTicket {

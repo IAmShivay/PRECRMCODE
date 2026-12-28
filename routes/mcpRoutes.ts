@@ -17,23 +17,24 @@ import { MCP_DEFAULT_MESSAGES_ENDPOINT } from '../types/constants.js';
 const router: Router = Router();
 
 const activeTransports = new Map<string, SSEServerTransport>();
+const sessionOwners = new Map<string, { workspaceId: number; userId: number; tokenHash: string }>();
 
 type McpAuthResult =
-  | { ok: true; workspaceId: number; userId: number }
+  | { ok: true; workspaceId: number; userId: number; tokenHash: string }
   | { ok: false; reason: 'missing' | 'invalid' };
 
-async function resolveMcpAuth(req: Request): Promise<McpAuthResult> {
+async function resolveMcpAuth(req: Request, allowQueryToken = false): Promise<McpAuthResult> {
   const authHeader = String(req.headers.authorization || '');
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-  const token = queryToken || bearerToken;
+  const queryToken = allowQueryToken && typeof req.query.token === 'string' ? req.query.token.trim() : '';
+  const token = bearerToken || queryToken;
 
   if (!token) {
     return { ok: false, reason: 'missing' };
   }
 
   const validation = await validateMcpToken(token);
-  if (!validation.valid || !validation.workspaceId || !validation.userId) {
+  if (!validation.valid || !validation.workspaceId || !validation.userId || !validation.tokenHash) {
     return { ok: false, reason: 'invalid' };
   }
 
@@ -41,7 +42,20 @@ async function resolveMcpAuth(req: Request): Promise<McpAuthResult> {
     ok: true,
     workspaceId: validation.workspaceId,
     userId: validation.userId,
+    tokenHash: validation.tokenHash,
   };
+}
+
+function closeSessionsForToken(tokenHash: string): void {
+  for (const [sessionId, owner] of sessionOwners) {
+    if (owner.tokenHash !== tokenHash) continue;
+    sessionOwners.delete(sessionId);
+    const transport = activeTransports.get(sessionId);
+    activeTransports.delete(sessionId);
+    if (transport) {
+      void transport.close().catch(() => undefined);
+    }
+  }
 }
 
 function sendMcpAuthError(res: Response, reason: 'missing' | 'invalid'): void {
@@ -97,7 +111,8 @@ router.delete('/', (_req: Request, res: Response): void => {
 });
 
 router.get('/sse', async (req: Request, res: Response): Promise<void> => {
-  const auth = await resolveMcpAuth(req);
+  // EventSource cannot send headers, so the SSE handshake also accepts ?token=
+  const auth = await resolveMcpAuth(req, true);
   if (!auth.ok) {
     sendMcpAuthError(res, auth.reason);
     return;
@@ -107,9 +122,15 @@ router.get('/sse', async (req: Request, res: Response): Promise<void> => {
   const server = createCrmMcpServer(auth.workspaceId, auth.userId);
 
   activeTransports.set(transport.sessionId, transport);
+  sessionOwners.set(transport.sessionId, {
+    workspaceId: auth.workspaceId,
+    userId: auth.userId,
+    tokenHash: auth.tokenHash,
+  });
 
   transport.onclose = () => {
     activeTransports.delete(transport.sessionId);
+    sessionOwners.delete(transport.sessionId);
   };
 
   await server.connect(transport);
@@ -123,8 +144,23 @@ router.post('/messages', async (req: Request, res: Response): Promise<void> => {
   }
 
   const transport = activeTransports.get(sessionId);
-  if (!transport) {
+  const owner = sessionOwners.get(sessionId);
+  if (!transport || !owner) {
     res.status(404).json({ status: 'error', message: 'MCP session not found' });
+    return;
+  }
+
+  const auth = await resolveMcpAuth(req, true);
+  if (!auth.ok) {
+    sendMcpAuthError(res, auth.reason);
+    return;
+  }
+  if (
+    auth.tokenHash !== owner.tokenHash ||
+    auth.workspaceId !== owner.workspaceId ||
+    auth.userId !== owner.userId
+  ) {
+    sendMcpAuthError(res, 'invalid');
     return;
   }
 
@@ -147,7 +183,10 @@ router.get(
         return;
       }
       const tokens = await listWorkspaceMcpTokens(workspaceId);
-      res.json({ status: 'success', data: tokens });
+      res.json({
+        status: 'success',
+        data: tokens.map(({ token_hash, ...rest }) => rest),
+      });
     } catch (error: any) {
       console.error('Error in GET /api/mcp/tokens:', error);
       res.status(500).json({ status: 'error', message: error?.message || 'Failed to list tokens' });
@@ -164,8 +203,7 @@ router.post(
     res: Response<ApiResponse<any>>
   ): Promise<void> => {
     try {
-      const workspaceId = Number(req.query.workspace_id || req.body?.name ? (req as any).query?.workspace_id : 0);
-      const effectiveWorkspaceId = Number(workspaceId > 0 ? workspaceId : (req.headers['x-workspace-id'] || 0));
+      const effectiveWorkspaceId = Number(req.query.workspace_id || req.headers['x-workspace-id'] || 0);
       if (!Number.isFinite(effectiveWorkspaceId) || effectiveWorkspaceId <= 0) {
         res.status(400).json({ status: 'error', message: 'workspace_id query or header is required' });
         return;
@@ -210,7 +248,19 @@ router.delete(
         res.status(403).json({ status: 'error', message: 'Admin role required to revoke tokens' });
         return;
       }
+      const existing = (await listWorkspaceMcpTokens(workspaceId)).find((token) => token.id === tokenId);
+      if (!existing) {
+        res.status(404).json({ status: 'error', message: 'Token not found' });
+        return;
+      }
       const revoked = await revokeWorkspaceMcpToken(workspaceId, tokenId);
+      if (!revoked) {
+        res.status(500).json({ status: 'error', message: 'Failed to revoke token' });
+        return;
+      }
+      if (existing.token_hash) {
+        closeSessionsForToken(existing.token_hash);
+      }
       res.json({ status: 'success', data: { revoked } });
     } catch (error: any) {
       console.error('Error in DELETE /api/mcp/tokens/:id:', error);

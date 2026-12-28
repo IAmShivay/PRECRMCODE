@@ -1,4 +1,5 @@
 import { isIP } from 'net';
+import { promises as dns } from 'dns';
 import { notificationsApi, tasksApi } from '../api.js';
 import { sendWorkspaceEmail } from '../leadAutoReplyEmail.js';
 import { sendWhatsAppTemplateFromAutomation } from '../whatsapp.js';
@@ -84,6 +85,51 @@ async function notify(ctx: ActionContext, userId: number, title: string, message
   });
 }
 
+const WEBHOOK_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const WEBHOOK_MAX_REDIRECTS = 3;
+
+function parseIpv4(ip: string): number[] | null {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  const nums = parts.map((part) => Number(part));
+  return nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) ? nums : null;
+}
+
+function isPrivateOrReservedIp(rawIp: string): boolean {
+  const ip = rawIp.replace(/^\[|\]$/g, '').toLowerCase();
+  let v4 = parseIpv4(ip);
+  if (!v4) {
+    const mappedDec = ip.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+    const mappedHex = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (mappedDec) v4 = parseIpv4(mappedDec[1] ?? '');
+    else if (mappedHex) {
+      const hi = parseInt(mappedHex[1] ?? '0', 16);
+      const lo = parseInt(mappedHex[2] ?? '0', 16);
+      v4 = [hi >> 8, hi & 0xff, lo >> 8, lo & 0xff];
+    }
+  }
+  if (v4) {
+    const [a = 0, b = 0] = v4;
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      a >= 224 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    );
+  }
+  if (isIP(ip) !== 6) return false;
+  if (ip === '::' || ip === '::1') return true;
+  const first = parseInt(ip.split(':')[0] || '0', 16);
+  if ((first & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+  if ((first & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((first & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  return false;
+}
+
 function assertPublicHttpsUrl(raw: string): URL {
   let url: URL;
   try {
@@ -91,12 +137,30 @@ function assertPublicHttpsUrl(raw: string): URL {
   } catch {
     throw new SkipRun('Webhook URL is not valid');
   }
-  const host = url.hostname.toLowerCase();
-  const privateIp = isIP(host) && /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|0\.|::1|fc|fd|fe80)/.test(host);
-  if (url.protocol !== 'https:' || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || privateIp) {
+  if (url.protocol !== 'https:' || url.username || url.password) {
     throw new SkipRun('Webhook URL must be a public https:// address');
   }
   return url;
+}
+
+async function assertPublicWebhookTarget(url: URL): Promise<void> {
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.localhost')) {
+    throw new SkipRun('Webhook URL must be a public https:// address');
+  }
+  if (isIP(host)) {
+    if (isPrivateOrReservedIp(host)) throw new SkipRun('Webhook URL must be a public https:// address');
+    return;
+  }
+  let addresses: Array<{ address: string; family: number }> = [];
+  try {
+    addresses = await dns.lookup(host, { all: true, verbatim: true });
+  } catch {
+    throw new SkipRun('Webhook URL could not be resolved');
+  }
+  if (addresses.length === 0 || addresses.some((entry) => isPrivateOrReservedIp(entry.address))) {
+    throw new SkipRun('Webhook URL resolves to a private address');
+  }
 }
 
 export async function runAction(ctx: ActionContext): Promise<string> {
@@ -198,27 +262,40 @@ export async function runAction(ctx: ActionContext): Promise<string> {
     }
 
     case 'send_webhook': {
-      const url = assertPublicHttpsUrl(String(config.url || '').trim());
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
-      try {
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'User-Agent': 'ScraftCRM-Automations/1.0' },
-          body: JSON.stringify({
-            event: ctx.rule.trigger_type,
-            automation: { id: ctx.rule.id, name: ctx.rule.name },
-            workspace_id: ctx.rule.workspace_id,
-            deal: ctx.deal,
-            lead: ctx.lead ? { id: ctx.lead.id, name: ctx.lead.name, email: ctx.lead.email, phone: ctx.lead.phone } : null,
-            sent_at: new Date().toISOString(),
-          }),
-          signal: controller.signal,
-        });
+      let target = assertPublicHttpsUrl(String(config.url || '').trim());
+      const body = JSON.stringify({
+        event: ctx.rule.trigger_type,
+        automation: { id: ctx.rule.id, name: ctx.rule.name },
+        workspace_id: ctx.rule.workspace_id,
+        deal: ctx.deal,
+        lead: ctx.lead ? { id: ctx.lead.id, name: ctx.lead.name, email: ctx.lead.email, phone: ctx.lead.phone } : null,
+        sent_at: new Date().toISOString(),
+      });
+      for (let redirectCount = 0; ; redirectCount++) {
+        await assertPublicWebhookTarget(target);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
+        let response: Response;
+        try {
+          response = await fetch(target, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'User-Agent': 'ScraftCRM-Automations/1.0' },
+            body,
+            signal: controller.signal,
+            redirect: 'manual',
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+        if (WEBHOOK_REDIRECT_STATUSES.has(response.status)) {
+          if (redirectCount >= WEBHOOK_MAX_REDIRECTS) throw new Error('Webhook redirected too many times');
+          const location = response.headers.get('location');
+          if (!location) throw new Error(`Webhook answered ${response.status}`);
+          target = assertPublicHttpsUrl(new URL(location, target).toString());
+          continue;
+        }
         if (!response.ok) throw new Error(`Webhook answered ${response.status}`);
         return `Webhook delivered (${response.status})`;
-      } finally {
-        clearTimeout(timer);
       }
     }
 

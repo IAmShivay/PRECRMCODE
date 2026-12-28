@@ -194,7 +194,7 @@ export default function Features() {
         </div>
 
         {/* Tab Detail Panel */}
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-16 items-center">
+        <div id="integrations" className="grid grid-cols-1 lg:grid-cols-2 gap-16 items-center scroll-mt-28">
           <div className="space-y-8 transition-all duration-500">
             <div>
               <h3 className="text-3xl font-extrabold text-black mb-2">

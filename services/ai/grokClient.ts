@@ -55,15 +55,18 @@ export interface GrokChatCompletionResponse {
   }>;
 }
 
-export function getGrokApiKey(): string | null {
-  const key =
-    process.env.GROQ_API_KEY ||
-    process.env.GROK_API_KEY ||
-    process.env.XAI_API_KEY;
-  if (key && key.trim().length > 0) {
-    return key.trim();
-  }
+type AiProvider = 'groq' | 'xai';
+
+function getGrokProvider(): { apiKey: string; provider: AiProvider } | null {
+  const groqKey = (process.env.GROQ_API_KEY || '').trim();
+  if (groqKey) return { apiKey: groqKey, provider: 'groq' };
+  const xaiKey = (process.env.GROK_API_KEY || process.env.XAI_API_KEY || '').trim();
+  if (xaiKey) return { apiKey: xaiKey, provider: 'xai' };
   return null;
+}
+
+export function getGrokApiKey(): string | null {
+  return getGrokProvider()?.apiKey ?? null;
 }
 
 export function isGrokConfigured(): boolean {
@@ -74,25 +77,21 @@ export function isGrokConfigured(): boolean {
 export async function callGrokChat(
   request: GrokChatCompletionRequest
 ): Promise<GrokChatCompletionResponse> {
-  const apiKey = getGrokApiKey();
-  if (!apiKey || !isGrokConfigured()) {
+  const providerConfig = getGrokProvider();
+  if (!providerConfig || !isGrokConfigured()) {
     throw new Error('Valid AI API key is not configured');
   }
+  const { apiKey, provider } = providerConfig;
 
-  const isGroq = apiKey.startsWith('gsk_') || Boolean(process.env.GROQ_API_KEY && !process.env.GROK_API_KEY);
-  const defaultUrl = isGroq ? GROQ_API_URL : GROK_API_URL;
-  const defaultModel = isGroq ? DEFAULT_GROQ_MODEL : DEFAULT_GROK_MODEL;
-
-  const endpoint =
-    process.env.GROQ_API_URL ||
-    process.env.GROK_API_URL ||
-    defaultUrl;
+  const isGroq = provider === 'groq';
+  const endpoint = isGroq
+    ? process.env.GROQ_API_URL || GROQ_API_URL
+    : process.env.GROK_API_URL || GROK_API_URL;
 
   const model =
     request.model ||
-    process.env.GROQ_MODEL ||
-    process.env.GROK_MODEL ||
-    defaultModel;
+    (isGroq ? process.env.GROQ_MODEL : process.env.GROK_MODEL) ||
+    (isGroq ? DEFAULT_GROQ_MODEL : DEFAULT_GROK_MODEL);
 
   const payload: Record<string, any> = {
     model,
@@ -112,6 +111,7 @@ export async function callGrokChat(
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(30_000),
   });
 
   if (!response.ok) {

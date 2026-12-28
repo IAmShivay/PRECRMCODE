@@ -47,7 +47,7 @@ export async function createWorkspaceMcpToken(
 
 export async function validateMcpToken(
   token: string
-): Promise<{ valid: boolean; workspaceId?: number; userId?: number }> {
+): Promise<{ valid: boolean; workspaceId?: number; userId?: number; tokenHash?: string }> {
   if (!token || !token.startsWith(MCP_TOKEN_PREFIX)) {
     return { valid: false };
   }
@@ -63,6 +63,7 @@ export async function validateMcpToken(
       valid: true,
       workspaceId: Number(row.workspace_id),
       userId: Number(payload.user_id),
+      tokenHash,
     };
   } catch {
     return { valid: false };

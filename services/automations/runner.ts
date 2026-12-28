@@ -25,7 +25,7 @@ const ERROR_LOG_INTERVAL_MS = 10 * 60_000;
 
 const rowsOf = (res: any): any[] => (res?.status === 'success' && Array.isArray(res.data) ? res.data : []);
 
-function conditionsMet(conditions: AutomationConditions, deal: DealSnapshot | null, lead: any | null): string | null {
+export function conditionsMet(conditions: AutomationConditions, deal: DealSnapshot | null, lead: any | null): string | null {
   const value = deal?.value ?? 0;
   if (conditions.min_value != null && value < Number(conditions.min_value)) return `Value below ${conditions.min_value}`;
   if (conditions.max_value != null && value > Number(conditions.max_value)) return `Value above ${conditions.max_value}`;
@@ -54,12 +54,21 @@ async function finish(run: any, status: string, fields: { result?: string; error
   });
 }
 
+const CLAIM_VERIFY_DELAY_MS = 400;
+
 async function claim(run: any): Promise<any | null> {
   const claimId = `${workerId}-${crypto.randomUUID()}`;
   await automationRunsApi.update(Number(run.id), { status: RUN_STATUS.RUNNING, claim_id: claimId, updated_at: nowSql() });
   const check: any = await automationRunsApi.get(Number(run.id));
   const fresh = Array.isArray(check?.data) ? check.data[0] : check?.data;
-  return fresh?.claim_id === claimId ? { ...fresh, claim_id: claimId } : null;
+  if (fresh?.claim_id !== claimId) return null;
+  // The store has no compare-and-swap, so verify once more after a jittered
+  // delay to close the window where a racing worker could overwrite our claim
+  // between the first write and read.
+  await new Promise((resolve) => setTimeout(resolve, CLAIM_VERIFY_DELAY_MS + Math.random() * 300));
+  const confirm: any = await automationRunsApi.get(Number(run.id));
+  const confirmed = Array.isArray(confirm?.data) ? confirm.data[0] : confirm?.data;
+  return confirmed?.claim_id === claimId ? { ...confirmed, claim_id: claimId } : null;
 }
 
 async function execute(run: any) {
@@ -103,7 +112,14 @@ async function execute(run: any) {
 async function requeueStale() {
   const stale = rowsOf(await automationRunsApi.list({ status: RUN_STATUS.RUNNING, limit: RUN_LIST_LIMIT }, { fresh: true }))
     .filter((run) => Date.now() - parseSqlDate(run.updated_at) > STALE_RUN_MS);
-  await Promise.all(stale.map((run) => finish(run, RUN_STATUS.PENDING, { error: 'Requeued after a stalled run' })));
+  await Promise.all(
+    stale.map((run) => {
+      const attempts = Number(run.attempts || 0) + 1;
+      return attempts >= RUN_MAX_ATTEMPTS
+        ? finish(run, RUN_STATUS.FAILED, { error: 'Run stalled too many times', attempts })
+        : finish(run, RUN_STATUS.PENDING, { error: 'Requeued after a stalled run', attempts });
+    })
+  );
 }
 
 /** Runs due automation steps. Safe to call often; overlapping calls coalesce. */

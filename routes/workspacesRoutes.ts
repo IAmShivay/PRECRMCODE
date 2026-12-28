@@ -1186,17 +1186,43 @@ router.post('/:workspaceId/members/invite', authMiddleware, workspaceAuthMiddlew
       try {
         membersResponse = await workspaceMembersApi.getWorkspaceMembers({ workspace_id: Number(workspaceId), limit: 10000, bypassCache: true }) as ApiResponse<WorkspaceMember[]>;
       } catch (memberErr) {
-        logJson('warn', 'workspace_invite_member_check_failed', {
+        logJson('error', 'workspace_invite_member_check_failed', {
           traceId,
           workspaceId: Number(workspaceId),
           invitedEmail: maskEmail(normalizedEmail),
           err: errorToLogObject(memberErr),
         });
+        const unavailableResponse: AuthErrorResponse = {
+          success: false,
+          status: 'error',
+          error: 'Unable to verify workspace members right now. Please try again.',
+        };
+        res.status(503).json(unavailableResponse);
+        return;
       }
-      if (membersResponse && membersResponse.status === 'success' && membersResponse.data) {
+
+      if (!membersResponse || membersResponse.status !== 'success') {
+        logJson('error', 'workspace_invite_member_check_failed', {
+          traceId,
+          workspaceId: Number(workspaceId),
+          invitedEmail: maskEmail(normalizedEmail),
+          err: errorToLogObject((membersResponse as any)?.message || (membersResponse as any)?.error || 'Member lookup failed'),
+        });
+        const unavailableResponse: AuthErrorResponse = {
+          success: false,
+          status: 'error',
+          error: 'Unable to verify workspace members right now. Please try again.',
+        };
+        res.status(503).json(unavailableResponse);
+        return;
+      }
+
+      {
         const members: WorkspaceMember[] = Array.isArray(membersResponse.data)
           ? membersResponse.data
-          : [membersResponse.data];
+          : membersResponse.data
+            ? [membersResponse.data]
+            : [];
 
         const existingMember: WorkspaceMember | undefined = members.find((m: WorkspaceMember) => Number(m.user_id) === user.id);
         if (existingMember) {
@@ -1366,7 +1392,7 @@ router.post('/:workspaceId/members/invite', authMiddleware, workspaceAuthMiddlew
             traceId,
             workspaceId: Number(workspaceId),
             invitedEmail: maskEmail(normalizedEmail),
-            existingToken: String(duplicate.token || '').substring(0, 8) + '...',
+            existingInvitationId: duplicate.id,
           });
           res.status(409).json({ status: 'error', message: 'An invitation is already pending for this email' } as any);
           return;
@@ -1414,7 +1440,7 @@ router.post('/:workspaceId/members/invite', authMiddleware, workspaceAuthMiddlew
         traceId,
         workspaceId: Number(workspaceId),
         invitedEmail: maskEmail(normalizedEmail),
-        token: token.substring(0, 8) + '...',
+        role: invitation.role,
         expiresAt: invitation.expires_at,
       });
 

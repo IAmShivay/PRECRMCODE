@@ -9,6 +9,15 @@ import { registerRunKicker } from '../services/automations/engine.js';
 import { loadDeal } from '../services/automations/dealOps.js';
 import type { AutomationRule } from '../services/automations/constants.js';
 
+// Guard: this smoke test creates and deletes rows in the live database
+// (workspace_id 999999). Require explicit opt-in.
+if (process.env.ALLOW_LIVE_DB_MUTATIONS !== '1') {
+  throw new Error(
+    'Refusing to run: this smoke test mutates the live database. ' +
+    'Run it intentionally with ALLOW_LIVE_DB_MUTATIONS=1.'
+  );
+}
+
 const WORKSPACE = 999999;
 const PIPELINE = 'default';
 const STAGE_NEW = 'new_lead';

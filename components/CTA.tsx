@@ -34,9 +34,9 @@ const CTA: React.FC = () => {
               <Link to="/signup" className="w-full sm:w-auto bg-white text-black px-10 py-4 rounded-full font-bold hover:bg-gray-100 transition-all active:scale-95 shadow-xl shadow-white/5 text-sm text-center">
                 Start Free Trial
               </Link>
-              <button className="w-full sm:w-auto text-white border border-white/20 bg-white/5 backdrop-blur-sm px-10 py-4 rounded-full font-bold hover:bg-white/10 transition-all text-sm">
+              <Link to="/support" className="w-full sm:w-auto text-white border border-white/20 bg-white/5 backdrop-blur-sm px-10 py-4 rounded-full font-bold hover:bg-white/10 transition-all text-sm text-center">
                 Schedule Demo Call
-              </button>
+              </Link>
             </div>
             <p className="mt-8 text-gray-500 text-xs font-bold tracking-wider uppercase">
               Free setup guidance &nbsp; • &nbsp; No credit card required

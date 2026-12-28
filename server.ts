@@ -152,8 +152,32 @@ const BACKGROUND_WORKERS_ENABLED =
   explicitWorkersEnabled ?? (PROCESS_ROLE ? isWorkerRole : true);
 const HTTP_SERVER_ENABLED = PROCESS_ROLE !== 'worker';
 const WORKER_INSTANCE_ID = `${process.env.WORKER_INSTANCE_ID || process.env.HOSTNAME || 'local'}-${process.pid}-${crypto.randomUUID()}`;
+// Background poller handles — cleared on graceful shutdown.
+const workerTimers: NodeJS.Timeout[] = [];
+// Worker cycles currently executing — graceful shutdown waits for them to drain.
+let workersInFlight = 0;
+let shutdownInitiated = false;
 
 app.set('trust proxy', readBoundedNumberEnv(process.env.TRUST_PROXY_HOPS, 1, 0, 10));
+app.disable('x-powered-by');
+
+// Baseline HTTP security headers on every response.
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+  res.setHeader('X-DNS-Prefetch-Control', 'off');
+  if (!req.path.startsWith('/api/')) {
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-site');
+  }
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  }
+  next();
+});
+
 if (allowedOrigins.length === 0) {
   console.warn('[Server] CORS_ALLOWED_ORIGINS is empty - allowing all origins. Set CORS_ALLOWED_ORIGINS in production.');
 }
@@ -423,9 +447,15 @@ const CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
 // cleanupDeletedLeads();
 
 if (BACKGROUND_WORKERS_ENABLED) {
-  setInterval(() => {
-    cleanupDeletedLeads();
-  }, CLEANUP_INTERVAL_MS);
+  workerTimers.push(setInterval(async () => {
+    if (shutdownInitiated) return;
+    workersInFlight++;
+    try {
+      await cleanupDeletedLeads();
+    } finally {
+      workersInFlight--;
+    }
+  }, CLEANUP_INTERVAL_MS));
 
   logInfo(`[Cleanup] Cleanup job scheduled to run every 24 hours`);
 } else {
@@ -933,9 +963,10 @@ if (BACKGROUND_WORKERS_ENABLED) {
   });
 
   let facebookWorkerRunning = false;
-  setInterval(async () => {
-    if (facebookWorkerRunning) return;
+  workerTimers.push(setInterval(async () => {
+    if (facebookWorkerRunning || shutdownInitiated) return;
     facebookWorkerRunning = true;
+    workersInFlight++;
     try {
       const didLead = await processOneFacebookLeadJob();
       const didImport = didLead ? false : await processOneFacebookImportJob();
@@ -944,40 +975,46 @@ if (BACKGROUND_WORKERS_ENABLED) {
       console.error('[Facebook Sync Worker] Poll cycle failed', error?.message || error);
     } finally {
       facebookWorkerRunning = false;
+      workersInFlight--;
     }
-  }, FACEBOOK_JOB_POLL_INTERVAL_MS);
+  }, FACEBOOK_JOB_POLL_INTERVAL_MS));
 
   let leadEmailWorkerRunning = false;
-  setInterval(async () => {
-    if (leadEmailWorkerRunning) return;
+  workerTimers.push(setInterval(async () => {
+    if (leadEmailWorkerRunning || shutdownInitiated) return;
     leadEmailWorkerRunning = true;
+    workersInFlight++;
     try {
       await processOneLeadAutoReplyEmailJob(WORKER_INSTANCE_ID);
     } catch (error: any) {
       console.error('[Lead Email Worker] Poll cycle failed', error?.message || error);
     } finally {
       leadEmailWorkerRunning = false;
+      workersInFlight--;
     }
-  }, LEAD_EMAIL_JOB_POLL_INTERVAL_MS);
+  }, LEAD_EMAIL_JOB_POLL_INTERVAL_MS));
 
   let whatsAppWorkerRunning = false;
-  setInterval(async () => {
-    if (whatsAppWorkerRunning) return;
+  workerTimers.push(setInterval(async () => {
+    if (whatsAppWorkerRunning || shutdownInitiated) return;
     whatsAppWorkerRunning = true;
+    workersInFlight++;
     try {
       await processOneWhatsAppSendJob(WORKER_INSTANCE_ID);
     } catch (error: any) {
       console.error('[WhatsApp Worker] Poll cycle failed', error?.message || error);
     } finally {
       whatsAppWorkerRunning = false;
+      workersInFlight--;
     }
-  }, WHATSAPP_JOB_POLL_INTERVAL_MS);
+  }, WHATSAPP_JOB_POLL_INTERVAL_MS));
 
   if (FACEBOOK_RECONCILIATION_ENABLED) {
     let facebookReconciliationRunning = false;
     const runFacebookReconciliation = async (): Promise<void> => {
-      if (facebookReconciliationRunning) return;
+      if (facebookReconciliationRunning || shutdownInitiated) return;
       facebookReconciliationRunning = true;
+      workersInFlight++;
       try {
         const result = await reconcileFacebookLeadForms({
           batchSize: FACEBOOK_RECONCILIATION_BATCH_SIZE,
@@ -995,15 +1032,16 @@ if (BACKGROUND_WORKERS_ENABLED) {
         );
       } finally {
         facebookReconciliationRunning = false;
+        workersInFlight--;
       }
     };
 
-    setTimeout(() => {
+    workerTimers.push(setTimeout(() => {
       void runFacebookReconciliation();
-    }, 10_000);
-    setInterval(() => {
+    }, 10_000));
+    workerTimers.push(setInterval(() => {
       void runFacebookReconciliation();
-    }, FACEBOOK_RECONCILIATION_INTERVAL_MS);
+    }, FACEBOOK_RECONCILIATION_INTERVAL_MS));
   }
 } else {
   logInfo('[Workers] Background workers disabled for this process', {
@@ -1012,10 +1050,54 @@ if (BACKGROUND_WORKERS_ENABLED) {
 }
 
 // Start server
-if (HTTP_SERVER_ENABLED) {
-  app.listen(PORT, () => {
-    console.log(`🚀 Server running on http://localhost:${PORT}`);
-  });
-} else {
+const httpServer = HTTP_SERVER_ENABLED
+  ? app.listen(PORT, () => {
+      console.log(`🚀 Server running on http://localhost:${PORT}`);
+    })
+  : null;
+if (!HTTP_SERVER_ENABLED) {
   logInfo('[Server] HTTP listener disabled for worker-only process');
 }
+
+// Graceful shutdown — stop polling workers, let in-flight cycles finish, and
+// drain HTTP connections on signal.
+const gracefulShutdown = (signal: string): void => {
+  if (shutdownInitiated) return;
+  shutdownInitiated = true;
+  logInfo(`[Server] ${signal} received — starting graceful shutdown`);
+
+  for (const timer of workerTimers) {
+    clearInterval(timer);
+    clearTimeout(timer);
+  }
+
+  const forceExit = setTimeout(() => {
+    console.error('[Server] Graceful shutdown timed out — forcing exit');
+    process.exit(1);
+  }, 30_000);
+  forceExit.unref();
+
+  const drainWorkers = async (): Promise<void> => {
+    const deadline = Date.now() + 20_000;
+    while (workersInFlight > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    if (workersInFlight > 0) {
+      logInfo('[Server] Shutdown proceeded with worker cycles still running', { workersInFlight });
+    }
+  };
+
+  void (async () => {
+    await drainWorkers();
+    if (!httpServer) {
+      process.exit(0);
+    }
+    httpServer.close(() => {
+      logInfo('[Server] HTTP server drained — exiting');
+      process.exit(0);
+    });
+  })();
+};
+
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));

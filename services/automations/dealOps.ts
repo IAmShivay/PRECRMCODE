@@ -1,11 +1,11 @@
 import crypto from 'crypto';
 import { dealsApi, dealStageHistoryApi, leadsApi } from '../api.js';
 import { parseDealFromLog } from '../deals.js';
+import { getDealStageConfigurationForPipeline, isWonStage } from '../dealStages.js';
 import { emitAutomationEvent } from './engine.js';
 import { nowSql, parseJsonObject } from './store.js';
 
 const DEAL_STATUS = 'deal';
-const WON_STAGE = 'won';
 
 export interface DealSnapshot {
   id: number;
@@ -71,13 +71,28 @@ export async function patchDeal(
   const now = nowSql();
   const nextStage = patch.stage ?? deal.stage;
   const nextOwner = patch.owner_id !== undefined ? patch.owner_id : deal.ownerId;
+
+  // Resolve "won"/conversion status from the workspace's stage configuration
+  // rather than a hardcoded slug — custom pipelines can rename or add stages.
+  const stageConfig = await getDealStageConfigurationForPipeline(deal.workspaceId, deal.pipelineSlug).catch(() => null);
+  const stages = stageConfig?.stages;
+  // On config-load failure, preserve the legacy slug check so 'won' still counts.
+  const resolveIsWon = (slug: string) => (Array.isArray(stages) ? isWonStage(stages, slug) : slug === 'won');
+  const nextIsWon = resolveIsWon(nextStage);
+  const prevIsWon = resolveIsWon(deal.stage);
+  const isConversionStage = (slug: string) =>
+    Array.isArray(stages) ? stages.some((s) => s.slug === slug && s.counts_as_conversion) : resolveIsWon(slug);
+  const nextIsConversion = isConversionStage(nextStage);
+  const prevIsConversion = isConversionStage(deal.stage);
+
   const nextPayload = {
     ...payload,
     stage: nextStage,
     owner_id: nextOwner,
     tags: patch.tags ? normalizeTags(patch.tags) : deal.tags,
     updated_at: now,
-    won_at: nextStage === WON_STAGE ? (deal.stage === WON_STAGE ? payload.won_at || now : now) : undefined,
+    won_at: nextIsWon ? (prevIsWon ? payload.won_at || now : now) : undefined,
+    converted_at: nextIsConversion ? (prevIsConversion ? payload.converted_at || payload.won_at || now : now) : undefined,
   };
 
   const res: any = await dealsApi.updateDeal(dealId, {

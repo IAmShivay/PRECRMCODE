@@ -28,15 +28,21 @@ const API_KEY = process.env.API_KEY;
 const INSTANCE = process.env.INSTANCE || '54182_scraft_crm_database';
 const API_BASE_URL = 'https://api.nocodebackend.com';
 
-// Script parameters
-const WORKSPACE_NAME = 'Montdor Interior';
-const START_DATE = '2025-02-11'; // Feb 11th, 2025
-const END_DATE = new Date().toISOString().split('T')[0]; // Today
+// Script parameters — workspace name is provided via env var or first CLI arg.
+const WORKSPACE_NAME = process.env.WORKSPACE_NAME || process.argv[2] || '';
+const START_DATE = process.env.START_DATE || '2025-02-11';
+const END_DATE = process.env.END_DATE || new Date().toISOString().split('T')[0]; // Today
 
 // Validate environment
 if (!API_KEY) {
   console.error('ERROR: API_KEY environment variable is not set');
   console.error('Please set it in .env.local file or export it before running this script');
+  process.exit(1);
+}
+
+if (!WORKSPACE_NAME) {
+  console.error('ERROR: workspace name is required. Set WORKSPACE_NAME or pass it as the first argument.');
+  console.error('Usage: WORKSPACE_NAME="My Workspace" node export-leads-to-excel.js');
   process.exit(1);
 }
 
@@ -143,7 +149,7 @@ async function fetchAllLeads(workspaceId, startDate, endDate) {
     // Filter by date range (created_at filtering)
     const filteredLeads = leads.filter(lead => {
       if (!lead.created_at) return true; // Include if no date
-      const leadDate = lead.created_at.split('T')[0];
+      const leadDate = toDateOnly(lead.created_at);
       return leadDate >= startDate && leadDate <= endDate;
     });
 
@@ -152,7 +158,7 @@ async function fetchAllLeads(workspaceId, startDate, endDate) {
     // Check if we should continue pagination
     // If the oldest lead on this page is before our start date, we can stop
     if (leads.length > 0) {
-      const oldestLeadDate = leads[leads.length - 1]?.created_at?.split('T')[0];
+      const oldestLeadDate = toDateOnly(leads[leads.length - 1]?.created_at);
       if (oldestLeadDate && oldestLeadDate < startDate) {
         hasMore = false;
       } else if (leads.length < limit) {
@@ -242,13 +248,26 @@ function formatDate(dateStr) {
 }
 
 /**
+ * Extract the YYYY-MM-DD date part from either ISO ('2025-02-11T10:00:00Z')
+ * or MySQL ('2025-02-11 10:00:00') formatted timestamps.
+ */
+function toDateOnly(value) {
+  return String(value || '').slice(0, 10);
+}
+
+/**
  * Escape CSV value
  */
 function escapeCsvValue(value) {
   if (value === null || value === undefined) return '';
-  const str = String(value);
+  let str = String(value);
+  // Neutralize spreadsheet formula injection: values starting (after optional
+  // leading whitespace) with = + - @ would be evaluated by Excel/Sheets.
+  if (/^[\t ]*[=+\-@]/.test(str)) {
+    str = `'${str}`;
+  }
   // If contains comma, quote, or newline, wrap in quotes and escape quotes
-  if (str.includes(',') || str.includes('"') || str.includes('\n')) {
+  if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r') || str.startsWith("'")) {
     return '"' + str.replace(/"/g, '""') + '"';
   }
   return str;

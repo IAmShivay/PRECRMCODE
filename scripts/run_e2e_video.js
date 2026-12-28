@@ -2,12 +2,22 @@ import { chromium } from 'playwright';
 import fs from 'node:fs';
 import path from 'node:path';
 
+// Guard: this script registers real users/workspaces via the running API.
+const E2E_BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:3006';
+const E2E_APP_URL = process.env.E2E_APP_URL || 'http://localhost:3000';
+if (process.env.E2E_ALLOW_LIVE_DB !== '1') {
+  throw new Error(
+    'Refusing to run: this E2E mutates the database behind the running server. ' +
+    'Set E2E_ALLOW_LIVE_DB=1 (and E2E_BASE_URL if targeting a non-local instance).'
+  );
+}
+
 async function main() {
   const timestamp = Date.now();
   const email = `playwright_e2e_${timestamp}@example.com`;
   const password = 'Password123!';
 
-  const signRes = await fetch('http://localhost:3006/api/users', {
+  const signRes = await fetch(`${E2E_BASE_URL}/api/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -22,7 +32,7 @@ async function main() {
   const token = signData.data.token;
   const user = signData.data.user;
 
-  const wsRes = await fetch('http://localhost:3006/api/workspaces', {
+  const wsRes = await fetch(`${E2E_BASE_URL}/api/workspaces`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -70,14 +80,14 @@ async function main() {
 
   const page = await context.newPage();
 
-  await page.goto('http://localhost:3000/dashboard', { waitUntil: 'networkidle' });
+  await page.goto(`${E2E_APP_URL}/dashboard`, { waitUntil: 'networkidle' });
   await page.waitForTimeout(2000);
 
   const settingsLink = page.locator('a[href="/settings"]');
   if (await settingsLink.isVisible()) {
     await settingsLink.click();
   } else {
-    await page.goto('http://localhost:3000/settings', { waitUntil: 'networkidle' });
+    await page.goto(`${E2E_APP_URL}/settings`, { waitUntil: 'networkidle' });
   }
   await page.waitForTimeout(2000);
 
@@ -112,7 +122,7 @@ async function main() {
   if (await dealsNavLink.isVisible()) {
     await dealsNavLink.click();
   } else {
-    await page.goto('http://localhost:3000/deals', { waitUntil: 'networkidle' });
+    await page.goto(`${E2E_APP_URL}/deals`, { waitUntil: 'networkidle' });
   }
   await page.waitForTimeout(3000);
 

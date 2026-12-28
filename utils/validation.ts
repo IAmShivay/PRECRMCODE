@@ -28,12 +28,12 @@ export const instagramOAuthCompleteSchema = z.object({
 }).strict();
 
 export const instagramReplySchema = z.object({
-  text: z.string().trim().min(1).max(1000).transform(value => value.replace(/<[^>]*>/g, '')).pipe(z.string().trim().min(1)),
+  text: z.string().trim().min(1).max(1000),
 }).strict();
 
 export const whatsAppSignupCompleteSchema = z.object({
   code: z.string().min(1).max(4096), state: z.string().min(1).max(4096),
-  waba_id: z.string().regex(/^\d+$/).max(64), phone_number_id: z.string().regex(/^\d+$/).max(64),
+  waba_id: z.string().regex(/^\d+$/).max(64), phone_number_id: z.string().regex(/^\d+$/).max(64).optional(),
 }).strict();
 
 export const whatsAppPhoneRegistrationSchema = z.object({ pin: z.string().regex(/^\d{6}$/) }).strict();

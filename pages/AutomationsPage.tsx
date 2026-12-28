@@ -32,6 +32,7 @@ import {
 
 const BLUE = 'bg-[#3F7DF4] hover:bg-[#2F6BE0] text-white';
 const LEAD_COLUMN = '__lead__';
+const NO_STAGE_COLUMN = '__nostage__';
 const OWNER = 'owner';
 
 const TRIGGER_LABEL: Record<AutomationTrigger, string> = {
@@ -160,15 +161,21 @@ const AutomationsPage: React.FC = () => {
     listAutomationRuns(workspaceId).then(setRuns).catch((error) => addToast('error', (error as Error).message));
   }, [tab, workspaceId, addToast]);
 
-  const columns = useMemo(
-    () => [{ slug: LEAD_COLUMN, name: 'New leads', color: '#94A3B8' }, ...stages],
-    [stages]
-  );
+  const columns = useMemo(() => {
+    const base = [{ slug: LEAD_COLUMN, name: 'New leads', color: '#94A3B8' }, ...stages];
+    // Rules saved without a stage would otherwise render in no column at all.
+    const hasStageless = rules.some(
+      (rule) => rule.trigger_type !== 'lead_created' && rule.pipeline_slug === pipeline && !String(rule.stage || '').trim()
+    );
+    return hasStageless ? [...base, { slug: NO_STAGE_COLUMN, name: 'No stage', color: '#9CA3AF' }] : base;
+  }, [stages, rules, pipeline]);
   const rulesFor = (column: string) =>
     rules.filter((rule) =>
       column === LEAD_COLUMN
         ? rule.trigger_type === 'lead_created'
-        : rule.trigger_type !== 'lead_created' && rule.pipeline_slug === pipeline && rule.stage === column
+        : rule.trigger_type !== 'lead_created' &&
+          rule.pipeline_slug === pipeline &&
+          (column === NO_STAGE_COLUMN ? !String(rule.stage || '').trim() : rule.stage === column)
     );
   const ruleName = (id: number) => rules.find((r) => r.id === id)?.name || actionMeta(rules.find((r) => r.id === id)?.action_type || 'send_email').label;
 
@@ -198,6 +205,7 @@ const AutomationsPage: React.FC = () => {
 
   const remove = async () => {
     if (!editing?.id) return;
+    if (!window.confirm(`Delete automation "${editing.name || 'Untitled'}"? This cannot be undone.`)) return;
     try {
       await deleteAutomation(workspaceId, editing.id);
       addToast('success', 'Automation deleted');

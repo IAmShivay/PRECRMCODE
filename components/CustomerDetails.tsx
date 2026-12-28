@@ -85,10 +85,13 @@ export default function CustomerDetails({ customer, currency, onSaved, onClose, 
       return;
     }
 
+    const trimmedEmail = draft.email.trim();
+    const trimmedPhone = draft.phone.trim();
     const update: CustomerProfileUpdate = {
       workspace_id: customer.workspace_id,
-      ...(draft.email.trim() !== (customer.lead_email || '') ? { email: draft.email.trim() } : {}),
-      ...(draft.phone.trim() !== (customer.lead_phone || '') ? { phone: draft.phone.trim() } : {}),
+      // Omit blank fields so the server removes the override and falls back to the lead value.
+      ...(trimmedEmail && trimmedEmail !== (customer.lead_email || '') ? { email: trimmedEmail } : {}),
+      ...(trimmedPhone && trimmedPhone !== (customer.lead_phone || '') ? { phone: trimmedPhone } : {}),
       address: draft.address.trim(),
       custom_fields: draft.custom_fields.map((field) => ({
         label: field.label.trim(),

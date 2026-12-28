@@ -23,6 +23,28 @@ interface SourceLog {
   created_at: string;
 }
 
+// MySQL DATETIME values are stored in UTC without a zone designator — normalize
+// to ISO UTC so they are not parsed as browser-local time.
+const parseDbDate = (value?: string | null): Date | null => {
+  const raw = String(value || '').trim();
+  if (!raw) return null;
+  const normalized = raw.includes('T') ? raw : `${raw.replace(' ', 'T')}Z`;
+  const d = new Date(normalized);
+  return Number.isNaN(d.getTime()) ? null : d;
+};
+
+const ANALYTICS_PAGE_SIZE = 5000;
+const ANALYTICS_MAX_RECORDS = 50000;
+
+const readJsonSafe = async (response: Response): Promise<any | null> => {
+  if (!response.ok) return null;
+  try {
+    return await response.json();
+  } catch {
+    return null;
+  }
+};
+
 const formatNumber = (value: number) => value.toLocaleString('en-US');
 
 const formatPercent = (value: number) => {
@@ -206,6 +228,10 @@ export default function Analytics() {
   }, [sources]);
 
   const getSourceLabel = React.useCallback((lead: Lead) => {
+    if (lead.source_id && sourceNameById[lead.source_id]) {
+      return sourceNameById[lead.source_id];
+    }
+
     const rawSource = (lead.source_old || '').trim();
 
     if (rawSource && sourceNameById[rawSource]) {
@@ -217,7 +243,7 @@ export default function Analytics() {
     }
 
     if (!rawSource) {
-      return 'Unknown';
+      return lead.source_id ? 'Unregistered Source' : 'Unknown';
     }
 
     if (rawSource.startsWith('src_')) {
@@ -226,6 +252,13 @@ export default function Analytics() {
 
     return toTitleCase(rawSource);
   }, [sourceNameById]);
+
+  // Group leads by their registry source id when present, falling back to the
+  // legacy free-text source — source_id is the canonical attribution.
+  const getSourceKey = React.useCallback(
+    (lead: Lead) => (lead.source_id || lead.source_old || 'unknown').trim() || 'unknown',
+    []
+  );
 
   const loadAnalytics = React.useCallback(async () => {
     if (!currentWorkspace) return;
@@ -247,7 +280,6 @@ export default function Analytics() {
 
       const leadParams = new URLSearchParams({
         workspace_id: String(currentWorkspace.id),
-        limit: '10000',
         includeTotal: 'true',
         sort: 'created_at',
         order: 'desc',
@@ -255,38 +287,52 @@ export default function Analytics() {
 
       const dealsParams = new URLSearchParams({
         workspace_id: String(currentWorkspace.id),
-        limit: '10000',
       });
 
-      const [leadsResponse, statusesResponse, sourcesResponse, dealsResponse, dealStagesResponse] = await Promise.all([
-        fetch(`${API_BASE_URL}/api/leads?${leadParams.toString()}`, { headers }),
+      const fetchAllPages = async (
+        path: string,
+        params: URLSearchParams
+      ): Promise<{ data: any[]; total: number | null }> => {
+        const all: any[] = [];
+        let total: number | null = null;
+        const maxPages = Math.ceil(ANALYTICS_MAX_RECORDS / ANALYTICS_PAGE_SIZE);
+        for (let page = 1; page <= maxPages; page++) {
+          const p = new URLSearchParams(params);
+          p.set('page', String(page));
+          p.set('limit', String(ANALYTICS_PAGE_SIZE));
+          const res = await fetch(`${API_BASE_URL}${path}?${p.toString()}`, { headers });
+          const payload = await readJsonSafe(res);
+          if (!res.ok || !payload || payload.status !== 'success' || !Array.isArray(payload.data)) {
+            if (page === 1) throw new Error(payload?.message || `Request failed (${res.status})`);
+            break;
+          }
+          all.push(...payload.data);
+          if (typeof payload?.metadata?.total === 'number') total = payload.metadata.total;
+          if (payload.data.length < ANALYTICS_PAGE_SIZE) break;
+        }
+        return { data: all, total };
+      };
+
+      const [statusesResponse, sourcesResponse, dealStagesResponse, leadsResult, dealsResult] = await Promise.all([
         fetch(`${API_BASE_URL}/api/lead-statuses?workspace_id=${currentWorkspace.id}`, { headers }),
         fetch(`${API_BASE_URL}/api/sources/${currentWorkspace.id}`, { headers }),
-        fetch(`${API_BASE_URL}/api/deals?${dealsParams.toString()}`, { headers }),
         fetch(`${API_BASE_URL}/api/deals/stages?workspace_id=${currentWorkspace.id}`, { headers }),
+        fetchAllPages('/api/leads', leadParams),
+        fetchAllPages('/api/deals', dealsParams),
       ]);
 
-      const leadsPayload = await leadsResponse.json();
-      const statusesPayload = await statusesResponse.json();
-      const sourcesPayload = await sourcesResponse.json();
-      const dealsPayload = await dealsResponse.json();
-      const dealStagesPayload = dealStagesResponse.ok ? await dealStagesResponse.json() : null;
+      const statusesPayload = await readJsonSafe(statusesResponse);
+      const sourcesPayload = await readJsonSafe(sourcesResponse);
+      const dealStagesPayload = await readJsonSafe(dealStagesResponse);
       if (dealStagesPayload?.status === 'success' && Array.isArray(dealStagesPayload.data)) {
         setDealStages(dealStagesPayload.data);
       }
 
-      if (leadsResponse.ok && leadsPayload.status === 'success' && Array.isArray(leadsPayload.data)) {
-        setLeads(leadsPayload.data);
-        if (leadsPayload.metadata && typeof leadsPayload.metadata.total === 'number') {
-          setLeadsTotal(leadsPayload.metadata.total);
-        } else {
-          setLeadsTotal(null);
-        }
-      } else {
-        throw new Error(leadsPayload.message || 'Failed to load leads');
-      }
+      setLeads(leadsResult.data);
+      setLeadsTotal(leadsResult.total);
+      setDeals(dealsResult.data as Deal[]);
 
-      if (statusesResponse.ok && statusesPayload.status === 'success' && Array.isArray(statusesPayload.data)) {
+      if (statusesResponse.ok && statusesPayload?.status === 'success' && Array.isArray(statusesPayload.data)) {
         const activeStatuses = (statusesPayload.data as LeadStatus[])
           .filter((status) => status.is_active === 1)
           .sort((a, b) => a.order_index - b.order_index);
@@ -295,16 +341,10 @@ export default function Analytics() {
         setStatuses([]);
       }
 
-      if (sourcesResponse.ok && sourcesPayload.status === 'success' && Array.isArray(sourcesPayload.data)) {
+      if (sourcesResponse.ok && sourcesPayload?.status === 'success' && Array.isArray(sourcesPayload.data)) {
         setSources(sourcesPayload.data as SourceLog[]);
       } else {
         setSources([]);
-      }
-
-      if (dealsResponse.ok && dealsPayload.status === 'success' && Array.isArray(dealsPayload.data)) {
-        setDeals(dealsPayload.data as Deal[]);
-      } else {
-        setDeals([]);
       }
 
       setLastUpdated(new Date());
@@ -329,13 +369,43 @@ export default function Analytics() {
 
   const totalLeads = leadsTotal ?? leads.length;
 
+  const dateRange = React.useMemo(() => computeDateRange(selectedRange), [selectedRange]);
+  const prevDateRange = React.useMemo(
+    () => computePreviousRange(dateRange.start, dateRange.end),
+    [dateRange]
+  );
+  const rangeDayCount = React.useMemo(
+    () => daysBetween(dateRange.start, dateRange.end),
+    [dateRange]
+  );
+
+  // Everything below the range selector is scoped to it: leads/deals whose
+  // creation date falls inside the selected period.
+  const periodLeads = React.useMemo(
+    () =>
+      leads.filter((lead) => {
+        const date = parseDbDate(lead.created_at);
+        return date !== null && date >= dateRange.start && date <= dateRange.end;
+      }),
+    [leads, dateRange]
+  );
+
+  const periodDeals = React.useMemo(
+    () =>
+      deals.filter((deal) => {
+        const date = parseDbDate(deal.created_at);
+        return date !== null && date >= dateRange.start && date <= dateRange.end;
+      }),
+    [deals, dateRange]
+  );
+
   const statusCounts = React.useMemo(() => {
     const counts = new Map<number, number>();
-    leads.forEach((lead) => {
+    periodLeads.forEach((lead) => {
       counts.set(lead.status_id, (counts.get(lead.status_id) || 0) + 1);
     });
     return counts;
-  }, [leads]);
+  }, [periodLeads]);
 
   const statusBreakdown = React.useMemo(() => {
     const breakdown = statuses.map((status) => ({
@@ -346,7 +416,7 @@ export default function Analytics() {
       type: status.type,
     }));
 
-    const unknownCount = leads.filter((lead) => !statusById.has(lead.status_id)).length;
+    const unknownCount = periodLeads.filter((lead) => !statusById.has(lead.status_id)).length;
     if (unknownCount > 0) {
       breakdown.push({
         id: -1,
@@ -358,7 +428,7 @@ export default function Analytics() {
     }
 
     return breakdown;
-  }, [leads, statuses, statusCounts, statusById]);
+  }, [periodLeads, statuses, statusCounts, statusById]);
 
   const statusTypeCounts = React.useMemo(() => {
     return statusBreakdown.reduce(
@@ -378,18 +448,8 @@ export default function Analytics() {
 
   const qualifiedCount = React.useMemo(() => {
     if (qualifiedStatusIds.size === 0) return 0;
-    return leads.filter((lead) => qualifiedStatusIds.has(lead.status_id)).length;
-  }, [leads, qualifiedStatusIds]);
-
-  const dateRange = React.useMemo(() => computeDateRange(selectedRange), [selectedRange]);
-  const prevDateRange = React.useMemo(
-    () => computePreviousRange(dateRange.start, dateRange.end),
-    [dateRange]
-  );
-  const rangeDayCount = React.useMemo(
-    () => daysBetween(dateRange.start, dateRange.end),
-    [dateRange]
-  );
+    return periodLeads.filter((lead) => qualifiedStatusIds.has(lead.status_id)).length;
+  }, [periodLeads, qualifiedStatusIds]);
   const rangeLabel = DATE_RANGE_LABEL[selectedRange];
 
   // Leads by day for chart, scoped to the selected date range
@@ -398,8 +458,8 @@ export default function Analytics() {
     const bucketIndex = new Map(buckets.map((bucket, index) => [bucket.key, index]));
 
     leads.forEach((lead) => {
-      const leadDate = new Date(lead.created_at);
-      if (Number.isNaN(leadDate.getTime())) return;
+      const leadDate = parseDbDate(lead.created_at);
+      if (!leadDate) return;
       const index = bucketIndex.get(formatDateKey(leadDate));
       if (index === undefined) return;
       buckets[index].count += 1;
@@ -419,8 +479,8 @@ export default function Analytics() {
     const bucketIndex = new Map(buckets.map((bucket, index) => [bucket.key, index]));
 
     leads.forEach((lead) => {
-      const leadDate = new Date(lead.created_at);
-      if (Number.isNaN(leadDate.getTime())) return;
+      const leadDate = parseDbDate(lead.created_at);
+      if (!leadDate) return;
       const index = bucketIndex.get(formatDateKey(leadDate));
       if (index === undefined) return;
       buckets[index].count += 1;
@@ -436,8 +496,8 @@ export default function Analytics() {
 
   const sourceBreakdown = React.useMemo(() => {
     const counts = new Map<string, { label: string; count: number }>();
-    leads.forEach((lead) => {
-      const key = (lead.source_old || 'unknown').trim() || 'unknown';
+    periodLeads.forEach((lead) => {
+      const key = getSourceKey(lead);
       const label = getSourceLabel(lead);
       const existing = counts.get(key) || { label, count: 0 };
       existing.count += 1;
@@ -452,13 +512,14 @@ export default function Analytics() {
         count: data.count,
       }))
       .sort((a, b) => b.count - a.count);
-  }, [leads, getSourceLabel]);
+  }, [periodLeads, getSourceLabel, getSourceKey]);
 
-  const emailValidCount = leads.filter((lead) => lead.email_valid === 1).length;
-  const phoneValidCount = leads.filter((lead) => lead.phone_valid === 1).length;
-  const emailValidRate = totalLeads ? emailValidCount / totalLeads : 0;
-  const phoneValidRate = totalLeads ? phoneValidCount / totalLeads : 0;
-  const qualifiedRate = totalLeads ? qualifiedCount / totalLeads : 0;
+  const periodTotalLeads = periodLeads.length;
+  const emailValidCount = periodLeads.filter((lead) => lead.email_valid === 1).length;
+  const phoneValidCount = periodLeads.filter((lead) => lead.phone_valid === 1).length;
+  const emailValidRate = periodTotalLeads ? emailValidCount / periodTotalLeads : 0;
+  const phoneValidRate = periodTotalLeads ? phoneValidCount / periodTotalLeads : 0;
+  const qualifiedRate = periodTotalLeads ? qualifiedCount / periodTotalLeads : 0;
   const conversionStageIds = React.useMemo(() => new Set(
     dealStages.length > 0
       ? dealStages.filter((stage) => stage.counts_as_conversion).map((stage) => stage.slug)
@@ -482,13 +543,13 @@ export default function Analytics() {
   const avgDealValue = closedDeals.length > 0 ? totalRevenue / closedDeals.length : 0;
 
   const openPipelineValue = React.useMemo(() => {
-    return deals
+    return periodDeals
       .filter((deal) => activeStageIds.has(String(deal.stage || '').trim()))
       .reduce((sum, deal) => sum + Number(deal.value || 0), 0);
-  }, [deals, activeStageIds]);
+  }, [periodDeals, activeStageIds]);
 
   const avgDealVelocity = React.useMemo(() => {
-    const closed = deals.filter(
+    const closed = periodDeals.filter(
       (deal) => {
         const stage = String(deal.stage || '').trim();
         return (conversionStageIds.has(stage) || stage === 'won' || stage === 'lost') && deal.created_at && deal.updated_at;
@@ -496,38 +557,39 @@ export default function Analytics() {
     );
     if (closed.length === 0) return 0;
     const totalDays = closed.reduce((sum, deal) => {
-      const start = new Date(deal.created_at!);
-      const end = new Date(deal.updated_at!);
+      const start = parseDbDate(deal.created_at);
+      const end = parseDbDate(deal.won_at || deal.converted_at || deal.updated_at);
+      if (!start || !end) return sum;
       const diffTime = Math.abs(end.getTime() - start.getTime());
       const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
       return sum + (diffDays || 1); // min 1 day
     }, 0);
     return Math.round(totalDays / closed.length);
-  }, [deals, conversionStageIds]);
+  }, [periodDeals, conversionStageIds]);
 
   const leadsWithDealsCount = React.useMemo(() => {
     const ids = new Set(deals.filter((deal) => deal.lead_id).map((deal) => deal.lead_id));
-    return leads.filter((lead) => ids.has(lead.id)).length;
-  }, [leads, deals]);
+    return periodLeads.filter((lead) => ids.has(lead.id)).length;
+  }, [periodLeads, deals]);
 
   const convertedLeadsCount = React.useMemo(() => {
     const ids = new Set(deals.filter((deal) => deal.lead_id && conversionStageIds.has(deal.stage)).map((deal) => deal.lead_id));
-    return leads.filter((lead) => ids.has(lead.id)).length;
-  }, [leads, deals, conversionStageIds]);
+    return periodLeads.filter((lead) => ids.has(lead.id)).length;
+  }, [periodLeads, deals, conversionStageIds]);
 
-  const leadToDealConversionRate = totalLeads > 0 ? convertedLeadsCount / totalLeads : 0;
+  const leadToDealConversionRate = periodTotalLeads > 0 ? convertedLeadsCount / periodTotalLeads : 0;
 
   const sourcePerformance = React.useMemo(() => {
-    const map = new Map<string, { label: string; leadCount: number; convertedCount: number; revenue: number }>();
+    const map = new Map<string, { label: string; leadCount: number; convertedLeadIds: Set<number>; revenue: number }>();
 
     // Map of lead ID to its source
     const leadSourceMap = new Map<number, string>();
-    leads.forEach((lead) => {
-      const key = (lead.source_old || 'unknown').trim() || 'unknown';
+    periodLeads.forEach((lead) => {
+      const key = getSourceKey(lead);
       leadSourceMap.set(lead.id, key);
 
       const label = getSourceLabel(lead);
-      const existing = map.get(key) || { label, leadCount: 0, convertedCount: 0, revenue: 0 };
+      const existing = map.get(key) || { label, leadCount: 0, convertedLeadIds: new Set<number>(), revenue: 0 };
       existing.leadCount += 1;
       map.set(key, existing);
     });
@@ -538,7 +600,9 @@ export default function Analytics() {
         if (sourceKey) {
           const existing = map.get(sourceKey);
           if (existing) {
-            if (conversionStageIds.has(String(deal.stage || '').trim())) existing.convertedCount += 1;
+            // Count each converted lead once — multiple deals on one lead must not
+            // push the conversion rate above 100%.
+            if (conversionStageIds.has(String(deal.stage || '').trim())) existing.convertedLeadIds.add(Number(deal.lead_id));
             if (deal.stage === 'won') existing.revenue += Number(deal.value || 0);
           }
         }
@@ -550,12 +614,12 @@ export default function Analytics() {
         source,
         label: data.label,
         leadCount: data.leadCount,
-        convertedCount: data.convertedCount,
+        convertedCount: data.convertedLeadIds.size,
         revenue: data.revenue,
-        conversionRate: data.leadCount > 0 ? data.convertedCount / data.leadCount : 0,
+        conversionRate: data.leadCount > 0 ? Math.min(1, data.convertedLeadIds.size / data.leadCount) : 0,
       }))
       .sort((a, b) => b.revenue - a.revenue || b.leadCount - a.leadCount);
-  }, [leads, deals, getSourceLabel, conversionStageIds]);
+  }, [periodLeads, deals, getSourceLabel, getSourceKey, conversionStageIds]);
 
   // Revenue by day for chart (scoped to selected date range)
   const revenueByDayForChart = React.useMemo(() => {
@@ -563,11 +627,9 @@ export default function Analytics() {
     const bucketIndex = new Map(buckets.map((bucket, index) => [bucket.key, index]));
 
     closedDeals.forEach((deal) => {
-      // Use updated_at (when deal was closed) if available, otherwise use created_at
-      const dateStr = deal.updated_at || deal.created_at;
-      if (!dateStr) return;
-      const dealDate = new Date(dateStr);
-      if (Number.isNaN(dealDate.getTime())) return;
+      // Prefer the actual won timestamp; fall back to updated_at/created_at.
+      const dealDate = parseDbDate(deal.won_at || deal.converted_at || deal.updated_at || deal.created_at);
+      if (!dealDate) return;
       const key = formatDateKey(dealDate);
       const index = bucketIndex.get(key);
       if (index === undefined) return;
@@ -580,19 +642,15 @@ export default function Analytics() {
   // Calculate revenue for selected period + previous period comparison
   const revenueForPeriod = React.useMemo(() => {
     return closedDeals.filter((deal) => {
-      const dateStr = deal.updated_at || deal.created_at;
-      if (!dateStr) return false;
-      const dealDate = new Date(dateStr);
-      return dealDate >= dateRange.start && dealDate <= dateRange.end;
+      const dealDate = parseDbDate(deal.won_at || deal.converted_at || deal.updated_at || deal.created_at);
+      return dealDate !== null && dealDate >= dateRange.start && dealDate <= dateRange.end;
     }).reduce((sum, deal) => sum + Number(deal.value || 0), 0);
   }, [closedDeals, dateRange]);
 
   const prevRevenueForPeriod = React.useMemo(() => {
     return closedDeals.filter((deal) => {
-      const dateStr = deal.updated_at || deal.created_at;
-      if (!dateStr) return false;
-      const dealDate = new Date(dateStr);
-      return dealDate >= prevDateRange.start && dealDate <= prevDateRange.end;
+      const dealDate = parseDbDate(deal.won_at || deal.converted_at || deal.updated_at || deal.created_at);
+      return dealDate !== null && dealDate >= prevDateRange.start && dealDate <= prevDateRange.end;
     }).reduce((sum, deal) => sum + Number(deal.value || 0), 0);
   }, [closedDeals, prevDateRange]);
 
@@ -606,7 +664,7 @@ export default function Analytics() {
 
   const dealPipeline = React.useMemo(() => {
     const stageCounts = new Map<string, { count: number; value: number }>();
-    deals.forEach((deal) => {
+    periodDeals.forEach((deal) => {
       const stage = String(deal.stage || 'new_lead').trim();
       const existing = stageCounts.get(stage) || { count: 0, value: 0 };
       existing.count += 1;
@@ -624,7 +682,7 @@ export default function Analytics() {
         value: data.value,
       }))
       .sort((a, b) => a.order - b.order);
-  }, [deals, DEAL_STAGE_META]);
+  }, [periodDeals, DEAL_STAGE_META]);
 
   if (!currentWorkspace) {
     return (
@@ -636,7 +694,7 @@ export default function Analytics() {
 
   return (
     <div className="w-full">
-      <main className="mx-auto w-full max-w-[1600px]">
+      <div className="mx-auto w-full max-w-[1600px]">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 sm:gap-4 mb-4">
           <div>
             <h1 className="text-xl sm:text-2xl font-semibold text-gray-900">Analytics</h1>
@@ -702,7 +760,7 @@ export default function Analytics() {
                 <div className="h-3 w-24 bg-gray-100 rounded mb-6" />
                 <div className="flex items-end gap-1 h-40">
                   {Array.from({ length: 20 }).map((_, i) => (
-                    <div key={i} className="flex-1 bg-gray-100 rounded-full" style={{ height: `${20 + Math.random() * 60}%` }} />
+                    <div key={i} className="flex-1 bg-gray-100 rounded-full" style={{ height: `${30 + ((i * 37) % 50)}%` }} />
                   ))}
                 </div>
               </div>
@@ -916,7 +974,7 @@ export default function Analytics() {
                   <span className="text-[10px] sm:text-xs font-bold uppercase tracking-wider text-blue-600 mb-1">Total Active Pipeline</span>
                   <span className="text-3xl font-extrabold text-gray-950 tracking-tight">{formatCurrency(openPipelineValue)}</span>
                   <span className="text-xs text-gray-500 mt-2 font-medium">
-                    Across {deals.filter(d => activeStageIds.has(d.stage || '')).length} active deals
+                    Across {periodDeals.filter(d => activeStageIds.has(d.stage || '')).length} active deals
                   </span>
                 </div>
                 <div className="pt-3 border-t border-gray-100 text-xs text-gray-400">
@@ -1045,11 +1103,11 @@ export default function Analytics() {
               {deals.length > 0 && (
                 <div className={`bg-white rounded-xl border border-gray-200 shadow-sm p-4 sm:p-5 ${dealPipeline.length > 4 ? 'lg:col-span-2' : ''}`}>
                   <h2 className="text-base sm:text-lg font-semibold text-gray-900">Deal pipeline</h2>
-                  <p className="text-xs sm:text-sm text-gray-500">{formatNumber(deals.length)} deals across {dealPipeline.length} stages</p>
+                  <p className="text-xs sm:text-sm text-gray-500">{formatNumber(periodDeals.length)} deals across {dealPipeline.length} stages</p>
 
                   <div className="mt-4 space-y-3">
                     {dealPipeline.map((stage) => {
-                      const percent = deals.length ? stage.count / deals.length : 0;
+                      const percent = periodDeals.length ? stage.count / periodDeals.length : 0;
                       return (
                         <div key={stage.stage}>
                           <div className="flex items-center justify-between text-xs sm:text-sm text-gray-600 mb-1.5">
@@ -1111,7 +1169,7 @@ export default function Analytics() {
             )}
           </>
         )}
-      </main>
+      </div>
     </div>
   );
 }

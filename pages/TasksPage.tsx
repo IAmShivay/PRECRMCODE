@@ -63,7 +63,7 @@ const TasksPage: React.FC = () => {
       <div className="border-b border-gray-200 bg-white px-4 sm:px-6 lg:px-8 py-4">
         <h1 className="text-[15px] font-bold uppercase tracking-wide text-gray-800">Tasks</h1>
       </div>
-      <main className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8 py-6">
+      <div className="mx-auto max-w-5xl px-4 sm:px-6 lg:px-8 py-6">
         <section className="rounded-md border border-gray-200 bg-white p-5">
           <div className="flex flex-wrap items-end justify-between gap-4 border-b border-gray-100">
             <div role="tablist" className="flex gap-6">
@@ -111,7 +111,7 @@ const TasksPage: React.FC = () => {
             })}
           </ul>
         </section>
-      </main>
+      </div>
     </div>
   );
 };

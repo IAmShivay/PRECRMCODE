@@ -22,16 +22,16 @@ const QUICK_PROMPTS = [
   'What deals are in Proposal stage?',
 ];
 
+const welcomeMessage = (): AiChatMessage => ({
+  id: `welcome_${Date.now()}`,
+  role: 'assistant',
+  content:
+    'Hello! I am your **Scraft CRM AI Assistant**.\nI can query your pipeline, search leads, check deal stage requirements, verify emails, or trigger WhatsApp follow-ups.\nHow can I help you today?',
+  timestamp: new Date().toISOString(),
+});
+
 export const AiChatWindow: React.FC<AiChatWindowProps> = ({ workspaceId, onClose }) => {
-  const [messages, setMessages] = useState<AiChatMessage[]>([
-    {
-      id: 'welcome',
-      role: 'assistant',
-      content:
-        'Hello! I am your **Scraft CRM AI Assistant**.\nI can query your pipeline, search leads, check deal stage requirements, verify emails, or trigger WhatsApp follow-ups.\nHow can I help you today?',
-      timestamp: new Date().toISOString(),
-    },
-  ]);
+  const [messages, setMessages] = useState<AiChatMessage[]>([welcomeMessage()]);
   const [inputText, setInputText] = useState('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [activeTool, setActiveTool] = useState<string | null>(null);
@@ -39,6 +39,7 @@ export const AiChatWindow: React.FC<AiChatWindowProps> = ({ workspaceId, onClose
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const abortRef = useRef<AbortController | null>(null);
 
   const scrollToBottom = () => {
     if (scrollRef.current) {
@@ -49,6 +50,17 @@ export const AiChatWindow: React.FC<AiChatWindowProps> = ({ workspaceId, onClose
   useEffect(() => {
     scrollToBottom();
   }, [messages, activeTool, isStreaming]);
+
+  useEffect(() => {
+    abortRef.current?.abort();
+    setMessages([welcomeMessage()]);
+    setStreamError(null);
+    setActiveTool(null);
+    setIsStreaming(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [workspaceId]);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
 
   const handleSendMessage = async (textToSend?: string) => {
     const text = (textToSend || inputText).trim();
@@ -74,6 +86,9 @@ export const AiChatWindow: React.FC<AiChatWindowProps> = ({ workspaceId, onClose
 
     setMessages((prev) => [...prev, userMessage, initialAssistantMessage]);
     setIsStreaming(true);
+
+    const controller = new AbortController();
+    abortRef.current = controller;
 
     try {
       await streamAiChat(
@@ -104,10 +119,11 @@ export const AiChatWindow: React.FC<AiChatWindowProps> = ({ workspaceId, onClose
             }
           } else if (event.type === 'action_required' && event.ticket) {
             setActiveTool(null);
+            const ticket = event.ticket;
             setMessages((prev) =>
               prev.map((msg) =>
                 msg.id === assistantPlaceholderId
-                  ? { ...msg, actionTicket: event.ticket }
+                  ? { ...msg, actionTickets: [...(msg.actionTickets || []), ticket] }
                   : msg
               )
             );
@@ -116,9 +132,11 @@ export const AiChatWindow: React.FC<AiChatWindowProps> = ({ workspaceId, onClose
           } else if (event.type === 'done') {
             setActiveTool(null);
           }
-        }
+        },
+        controller.signal
       );
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       setStreamError(err?.message || 'Failed to communicate with AI Assistant');
     } finally {
       setIsStreaming(false);
@@ -192,8 +210,12 @@ export const AiChatWindow: React.FC<AiChatWindowProps> = ({ workspaceId, onClose
           <ChatMessageItem
             key={message.id}
             message={message}
-            onActionResolved={() => {
-              handleSendMessage('I have confirmed the action. What is the updated status?');
+            onActionResolved={(status) => {
+              handleSendMessage(
+                status === 'confirmed'
+                  ? 'I have confirmed the action. What is the updated status?'
+                  : 'I rejected the proposed action. Please suggest an alternative or ask what I would like to do instead.'
+              );
             }}
           />
         ))}

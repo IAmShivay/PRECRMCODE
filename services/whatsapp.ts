@@ -129,6 +129,7 @@ export interface WhatsAppSendJobPayload {
     source_old?: string;
   };
   campaignId?: string;
+  actorUserId?: number;
   attempts: number;
   nextRunAt: string;
   createdAt: string;
@@ -215,9 +216,11 @@ function eventIdForTemplate(workspaceId: number, kind: WhatsAppTriggerKind): str
 export function buildWhatsAppJobEventId(
   workspaceId: number,
   leadId: number,
-  triggerKind: WhatsAppTriggerKind
+  triggerKind: WhatsAppTriggerKind,
+  campaignId?: string
 ): string {
-  return `wa_send_ws${workspaceId}_lead${leadId}_${triggerKind}`;
+  const base = `wa_send_ws${workspaceId}_lead${leadId}_${triggerKind}`;
+  return campaignId ? `${base}_${campaignId}` : base;
 }
 
 function templateSourceForKind(kind: WhatsAppTriggerKind): string {
@@ -242,14 +245,14 @@ function interpolateTemplate(template: string, context: Record<string, unknown>)
 }
 
 function extractBodyParameters(bodyTemplate: string, context: Record<string, unknown>): string[] {
+  // Every {{placeholder}} occurrence maps positionally to a Meta body parameter —
+  // repeated placeholders must each produce a value.
   const keys: string[] = [];
-  const seen = new Set<string>();
   const regex = /\{\{\s*([a-zA-Z0-9_.]+)\s*\}\}/g;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(bodyTemplate)) !== null) {
     const key = match[1] || '';
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
+    if (!key) continue;
     keys.push(key);
   }
   return keys.map((key) => resolvePathValue(context, key) || '-');
@@ -309,7 +312,7 @@ async function upsertWebhookLog(input: {
     const result = await webhookLogsApi.updateWebhookLog(Number(existing.id), body) as ApiResponse;
     if (result.status !== 'success') throw new Error('Unable to save WhatsApp configuration');
   } else {
-    const result = await webhookLogsApi.createWebhookLog(body as WebhookLog) as ApiResponse;
+    const result = await webhookLogsApi.createWebhookLog(body) as ApiResponse;
     if (result.status !== 'success') throw new Error('Unable to save WhatsApp configuration');
   }
 }
@@ -388,6 +391,15 @@ export async function upsertWhatsAppConfig(
     updated_at: nowIso,
   };
 
+  // A single WhatsApp phone number / WABA cannot be claimed by two workspaces —
+  // the shared delivery webhook would not know which tenant an event belongs to.
+  if (config.phone_number_id || config.waba_id) {
+    const conflict = await findWorkspaceUsingWhatsAppNumber(workspaceId, config.phone_number_id, config.waba_id);
+    if (conflict) {
+      throw new Error('This WhatsApp number is already connected to another workspace. Disconnect it there first.');
+    }
+  }
+
   await upsertWebhookLog({
     workspaceId,
     status: WA_CONFIG_STATUS,
@@ -397,6 +409,52 @@ export async function upsertWhatsAppConfig(
   });
 
   return maskConfig(config);
+}
+
+async function findWorkspaceUsingWhatsAppNumber(
+  workspaceId: number,
+  phoneNumberId: string,
+  wabaId: string
+): Promise<number | null> {
+  for (let page = 1; page <= 50; page++) {
+    const response = (await webhookLogsApi.getWebhookLogs({
+      status: WA_CONFIG_STATUS,
+      source: WA_CONFIG_SOURCE,
+      page,
+      limit: 100,
+      cache: 'no-store',
+    })) as ApiResponse<WebhookLog[]>;
+    if (response.status !== 'success' || !Array.isArray(response.data) || response.data.length === 0) return null;
+    for (const row of response.data) {
+      const otherWorkspace = Number(row.workspace_id);
+      if (!otherWorkspace || otherWorkspace === workspaceId) continue;
+      const other = normalizeConfig(row.payload, otherWorkspace);
+      if (!other) continue;
+      if ((phoneNumberId && other.phone_number_id === phoneNumberId) || (wabaId && other.waba_id === wabaId)) {
+        return otherWorkspace;
+      }
+    }
+    if (response.data.length < 100) return null;
+  }
+  return null;
+}
+
+export async function disconnectWhatsAppConfig(workspaceId: number): Promise<void> {
+  const existing = await getWhatsAppConfig(workspaceId);
+  if (!existing) return;
+  const cleared: WhatsAppWorkspaceConfig = {
+    ...existing,
+    enabled: false,
+    access_token_enc: '',
+    updated_at: new Date().toISOString(),
+  };
+  await upsertWebhookLog({
+    workspaceId,
+    status: WA_CONFIG_STATUS,
+    eventId: eventIdForConfig(workspaceId),
+    source: WA_CONFIG_SOURCE,
+    payload: cleared as unknown as Record<string, unknown>,
+  });
 }
 
 function normalizeTriggerConfig(payload: unknown, workspaceId: number): WhatsAppTriggerConfig {
@@ -606,6 +664,7 @@ export interface WhatsAppQueueInput {
   leadEmail?: string;
   leadSource?: string;
   campaignId?: string;
+  actorUserId?: number;
   forceResend?: boolean;
 }
 
@@ -683,6 +742,7 @@ export async function enqueueWhatsAppMessage(input: WhatsAppQueueInput): Promise
       ...(toTrimmedString(input.leadSource) ? { source_old: toTrimmedString(input.leadSource) } : {}),
     },
     ...(input.campaignId ? { campaignId: input.campaignId } : {}),
+    ...(input.actorUserId ? { actorUserId: input.actorUserId } : {}),
     attempts: 0,
     nextRunAt: nowIso,
     createdAt: nowIso,
@@ -757,7 +817,7 @@ async function createWhatsAppActivity(
     await leadActivitiesApi.createActivity({
       lead_id: leadId,
       workspace_id: workspaceId,
-      user_id: userId || 1,
+      user_id: userId || 0,
       type: 'whatsapp',
       title,
       description,
@@ -955,11 +1015,16 @@ export async function processOneWhatsAppSendJob(workerId = `wa-${process.pid}`):
   if (staleLog) {
     const stalePayload = parseSendJobPayload(staleLog.payload);
     if (stalePayload) {
+      const attempts = Number(stalePayload.attempts || 0) + 1;
+      const terminal = attempts >= WA_JOB_MAX_ATTEMPTS;
       await updateJobLog(staleLog, {
-        payload: JSON.stringify({ ...stalePayload, nextRunAt: new Date().toISOString() }),
-        status: WA_MSG_JOB_PENDING,
-        error: 'Requeued stale WhatsApp job',
+        payload: JSON.stringify({ ...stalePayload, attempts, nextRunAt: new Date().toISOString() }),
+        status: terminal ? WA_MSG_JOB_FAILED : WA_MSG_JOB_PENDING,
+        error: terminal ? 'Exceeded max attempts after stale requeues' : 'Requeued stale WhatsApp job',
       });
+      if (terminal && stalePayload.campaignId) {
+        await incrementCampaignStats(stalePayload.campaignId, stalePayload.workspaceId, 'failed');
+      }
       return true;
     }
   }
@@ -985,6 +1050,20 @@ export async function processOneWhatsAppSendJob(workerId = `wa-${process.pid}`):
     status: WA_MSG_JOB_PROCESSING,
     error: null,
   });
+
+  // NoCodeBackend offers no compare-and-swap: verify the claim actually landed so
+  // two workers polling concurrently cannot both send the same message.
+  await new Promise((resolve) => setTimeout(resolve, 300 + Math.floor(Math.random() * 300)));
+  const claimedLog = await findWebhookLogByEvent(
+    payload.workspaceId,
+    WA_MSG_JOB_PROCESSING,
+    String(log.event_id || ''),
+    WA_SEND_JOB_SOURCE
+  );
+  const claimedRecord = safeJsonParse(claimedLog?.payload);
+  if (!claimedLog || claimedRecord?.workerClaimId !== workerId) {
+    return true; // another worker won the claim
+  }
 
   const workspaceId = payload.workspaceId;
 
@@ -1092,7 +1171,7 @@ export async function processOneWhatsAppSendJob(workerId = `wa-${process.pid}`):
   await createWhatsAppActivity(
     payload.leadId,
     workspaceId,
-    1,
+    payload.actorUserId ?? 0,
     `WhatsApp sent to ${payload.lead.name}`,
     bodyPreview.slice(0, 500),
     {
@@ -1299,6 +1378,7 @@ export async function sendNoAnswerWhatsApp(input: {
     leadId: input.leadId,
     triggerKind: 'call_no_answer',
     leadName: lead.name,
+    actorUserId: input.userId,
     leadPhone: lead.phone,
     leadEmail: lead.email,
     leadSource: lead.source_old,
@@ -1348,6 +1428,7 @@ export async function resendWhatsAppForLead(input: {
     leadPhone: phoneValidation.normalized,
     leadEmail: lead.email,
     leadSource: lead.source_old,
+    actorUserId: input.userId,
     forceResend: true,
   });
 
@@ -1405,19 +1486,30 @@ export async function createWhatsAppCampaign(input: CreateCampaignInput): Promis
       }
     }
   } else {
-    const res = (await leadsApi.getLeads({
-      workspace_id: workspaceId,
-      limit: WA_CAMPAIGN_MAX_RECIPIENTS,
-    })) as ApiResponse<Lead[]>;
-    leads = asArray<Lead>(res.data).filter((l) => !l.deleted_at);
+    // Filter before capping: paginate until we have MAX_RECIPIENTS *matching*
+    // leads — applying status/source filters after a limited fetch silently
+    // drops matching leads that fall outside the first page.
+    const statusSet = input.statusIds && input.statusIds.length > 0
+      ? new Set(input.statusIds.map(Number))
+      : null;
+    const src = toTrimmedString(input.sourceFilter).toLowerCase();
 
-    if (input.statusIds && input.statusIds.length > 0) {
-      const statusSet = new Set(input.statusIds.map(Number));
-      leads = leads.filter((l) => l.status_id && statusSet.has(Number(l.status_id)));
-    }
-    if (input.sourceFilter) {
-      const src = input.sourceFilter.toLowerCase();
-      leads = leads.filter((l) => String(l.source_old || '').toLowerCase().includes(src));
+    for (let page = 1; leads.length < WA_CAMPAIGN_MAX_RECIPIENTS; page++) {
+      const res = (await leadsApi.getLeads({
+        workspace_id: workspaceId,
+        page,
+        limit: 500,
+      })) as ApiResponse<Lead[]>;
+      const batch = asArray<Lead>(res.data);
+      if (res.status !== 'success' || batch.length === 0) break;
+      for (const lead of batch) {
+        if (lead.deleted_at) continue;
+        if (statusSet && !(lead.status_id && statusSet.has(Number(lead.status_id)))) continue;
+        if (src && !String(lead.source_old || '').toLowerCase().includes(src)) continue;
+        leads.push(lead);
+        if (leads.length >= WA_CAMPAIGN_MAX_RECIPIENTS) break;
+      }
+      if (batch.length < 500) break;
     }
   }
 
@@ -1437,14 +1529,14 @@ export async function createWhatsAppCampaign(input: CreateCampaignInput): Promis
 
     validLeadIds.push(lead.id);
 
-    const eventId = buildWhatsAppJobEventId(workspaceId, lead.id, 'bulk_marketing');
+    const eventId = buildWhatsAppJobEventId(workspaceId, lead.id, input.templateKind, campaignId);
     const nextRunAt = new Date(Date.now() + Math.floor(i / WA_CAMPAIGN_RATE_PER_SECOND) * 1000).toISOString();
 
     const jobPayload: WhatsAppSendJobPayload = {
       kind: 'whatsapp_send_job',
       workspaceId,
       leadId: lead.id,
-      triggerKind: 'bulk_marketing',
+      triggerKind: input.templateKind,
       toPhone: phoneValidation.normalized,
       toPhoneDigits: phoneValidation.normalized.replace(/\D/g, ''),
       lead: {
@@ -1455,6 +1547,7 @@ export async function createWhatsAppCampaign(input: CreateCampaignInput): Promis
         source_old: lead.source_old,
       },
       campaignId,
+      actorUserId: input.createdByUserId,
       attempts: 0,
       nextRunAt,
       createdAt: new Date().toISOString(),
@@ -1571,15 +1664,13 @@ export async function listWhatsAppMessages(
     page: options?.page || 1,
     sort: 'id',
     order: 'desc',
+    ...(options?.leadId ? { lead_id: options.leadId } : {}),
   };
 
   const response = (await webhookLogsApi.getWebhookLogs(params)) as ApiResponse<WebhookLog[]>;
   if (response.status !== 'success' || !response.data) return [];
 
-  let logs = asArray<WebhookLog>(response.data);
-  if (options?.leadId) {
-    logs = logs.filter((log) => Number(log.lead_id) === Number(options.leadId));
-  }
+  const logs = asArray<WebhookLog>(response.data);
 
   return logs.map((log) => {
     const payload = safeJsonParse(log.payload) || {};
@@ -1593,7 +1684,16 @@ export async function listWhatsAppMessages(
   });
 }
 
+const WA_DELIVERY_STATUS_RANK: Record<string, number> = { sent: 1, delivered: 2, read: 3 };
+
 export async function handleWhatsAppDeliveryWebhook(body: Record<string, unknown>): Promise<void> {
+  // Cache resolved workspace configs so each status event doesn't re-read them.
+  const configByWorkspace = new Map<number, WhatsAppWorkspaceConfig | null>();
+  const getWorkspaceConfig = async (wsId: number): Promise<WhatsAppWorkspaceConfig | null> => {
+    if (!configByWorkspace.has(wsId)) configByWorkspace.set(wsId, await getWhatsAppConfig(wsId));
+    return configByWorkspace.get(wsId) ?? null;
+  };
+
   const entries = asArray<Record<string, unknown>>(body.entry);
   for (const entry of entries) {
     const changes = asArray<Record<string, unknown>>(entry.changes);
@@ -1601,23 +1701,48 @@ export async function handleWhatsAppDeliveryWebhook(body: Record<string, unknown
       const value = change.value as Record<string, unknown> | undefined;
       if (!value) continue;
 
+      const metadata = value.metadata as Record<string, unknown> | undefined;
+      const webhookPhoneNumberId = toTrimmedString(metadata?.phone_number_id);
+
       const statuses = asArray<Record<string, unknown>>(value.statuses);
       for (const statusObj of statuses) {
         const messageId = toTrimmedString(statusObj.id);
         const deliveryStatus = toTrimmedString(statusObj.status);
-        if (!messageId) continue;
+        if (!messageId || !deliveryStatus) continue;
 
         const eventId = `wa_log_${messageId}`;
         const response = (await webhookLogsApi.getWebhookLogs({
           status: WA_MSG_LOG_STATUS,
           event_id: eventId,
           limit: 5,
+          cache: 'no-store',
         })) as ApiResponse<WebhookLog[]>;
 
         const log = asArray<WebhookLog>(response.data)[0];
         if (!log) continue;
 
+        // Tenant check: the webhook's phone_number_id must belong to the workspace
+        // that owns this message log.
+        const wsId = Number(log.workspace_id);
+        if (webhookPhoneNumberId) {
+          const wsConfig = await getWorkspaceConfig(wsId);
+          if (wsConfig?.phone_number_id && wsConfig.phone_number_id !== webhookPhoneNumberId) continue;
+        }
+
         const payload = safeJsonParse(log.payload) || {};
+        const previousStatus = toTrimmedString(payload.delivery_status) || 'sent';
+        const prevRank = WA_DELIVERY_STATUS_RANK[previousStatus] ?? 0;
+
+        // Status regression / duplicate guard: 'failed' is terminal, forward-only
+        // transitions for sent -> delivered -> read.
+        if (previousStatus === 'failed') continue;
+        if (deliveryStatus === 'failed') {
+          if (prevRank > 1) continue;
+        } else {
+          const incomingRank = WA_DELIVERY_STATUS_RANK[deliveryStatus];
+          if (!incomingRank || incomingRank <= prevRank) continue;
+        }
+
         payload.delivery_status = deliveryStatus;
         if (deliveryStatus === 'delivered') payload.delivered_at = new Date().toISOString();
         if (deliveryStatus === 'read') payload.read_at = new Date().toISOString();
@@ -1638,9 +1763,10 @@ export async function handleWhatsAppDeliveryWebhook(body: Record<string, unknown
           created_at: log.created_at,
         });
 
-        if (deliveryStatus === 'delivered' && payload.campaign_id) {
+        // Count delivery once per message: first transition to delivered (or read,
+        // which implies delivered).
+        if (payload.campaign_id && (deliveryStatus === 'delivered' || deliveryStatus === 'read') && prevRank < 2) {
           const campaignId = String(payload.campaign_id);
-          const wsId = Number(log.workspace_id);
           const campaignLog = await findWebhookLogByEvent(wsId, WA_CAMPAIGN_STATUS, campaignId, WA_CONFIG_SOURCE);
           if (campaignLog?.payload) {
             const campaign = safeJsonParse(campaignLog.payload) as unknown as WhatsAppCampaignPayload;

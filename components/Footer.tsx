@@ -22,26 +22,23 @@ const Footer: React.FC = () => {
           <div>
             <h4 className="font-bold text-xs uppercase tracking-widest text-black mb-6">Product</h4>
             <ul className="space-y-4 text-sm text-gray-500 font-light">
-              <li><a href="#" className="hover:text-black transition-colors">Features</a></li>
-              <li><a href="#" className="hover:text-black transition-colors">Integrations</a></li>
-              <li><a href="#" className="hover:text-black transition-colors">Enterprise</a></li>
-              <li><a href="#" className="hover:text-black transition-colors">Solutions</a></li>
+              <li><a href="/#product" className="hover:text-black transition-colors">Features</a></li>
+              <li><a href="/#integrations" className="hover:text-black transition-colors">Integrations</a></li>
+              <li><a href="/#whatsapp-automation" className="hover:text-black transition-colors">WhatsApp Automation</a></li>
+              <li><a href="/#pricing" className="hover:text-black transition-colors">Pricing</a></li>
             </ul>
           </div>
           <div>
             <h4 className="font-bold text-xs uppercase tracking-widest text-black mb-6">Resources</h4>
             <ul className="space-y-4 text-sm text-gray-500 font-light">
-              <li><a href="#" className="hover:text-black transition-colors">Documentation</a></li>
-              <li><a href="#" className="hover:text-black transition-colors">Help Center</a></li>
-              <li><a href="#" className="hover:text-black transition-colors">Community</a></li>
-              <li><a href="#" className="hover:text-black transition-colors">API Reference</a></li>
+              <li><Link to="/help" className="hover:text-black transition-colors">Help Center</Link></li>
+              <li><Link to="/contact" className="hover:text-black transition-colors">Contact Us</Link></li>
+              <li><a href="mailto:hello@scraft.studio" className="hover:text-black transition-colors">Email Support</a></li>
             </ul>
           </div>
           <div>
             <h4 className="font-bold text-xs uppercase tracking-widest text-black mb-6">Company</h4>
             <ul className="space-y-4 text-sm text-gray-500 font-medium">
-              <li><a href="#" className="hover:text-black transition-colors">About Us</a></li>
-              <li><a href="#" className="hover:text-black transition-colors">Careers</a></li>
               <li><Link to="/privacy" className="hover:text-black transition-colors">Privacy Policy</Link></li>
               <li><Link to="/terms" className="hover:text-black transition-colors">Terms of Service</Link></li>
               <li><Link to="/data-deletion" className="hover:text-black transition-colors">Data Deletion</Link></li>
@@ -53,9 +50,7 @@ const Footer: React.FC = () => {
         <div className="pt-10 border-t border-gray-50 flex flex-col md:flex-row justify-between items-center text-sm text-gray-400 font-light">
           <p>© 2026 Next Up Design. All rights reserved. Break the ice CRM | Scraft Studio</p>
           <div className="flex space-x-6 mt-4 md:mt-0">
-            <a href="#" className="hover:text-black transition-colors">Twitter</a>
-            <a href="#" className="hover:text-black transition-colors">LinkedIn</a>
-            <a href="#" className="hover:text-black transition-colors">Instagram</a>
+            <a href="mailto:hello@scraft.studio" className="hover:text-black transition-colors">hello@scraft.studio</a>
           </div>
         </div>
       </div>

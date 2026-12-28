@@ -403,7 +403,7 @@ export default function WorkspaceSources() {
   return (
     <div className="min-h-screen bg-gray-50">
       {/* Sources List */}
-      <main className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
+      <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 py-6 sm:py-8">
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:justify-between sm:items-center gap-4 mb-6">
           <div>
@@ -592,7 +592,7 @@ export default function WorkspaceSources() {
             })}
           </div>
         )}
-      </main>
+      </div>
 
       {/* Add Source Modal */}
       {showAddModal && (

@@ -11,6 +11,22 @@ import type { AiActionTicket } from '../../types/index.js';
 import { executeCrmTool } from '../mcp/toolRegistry.js';
 
 const tickets = new Map<string, AiActionTicket>();
+const confirming = new Set<string>();
+const MAX_TICKETS = 500;
+
+function sweepTickets(): void {
+  const now = Date.now();
+  for (const [id, ticket] of tickets) {
+    if (now > ticket.expires_at || ticket.status !== AI_ACTION_STATUS_PENDING) {
+      tickets.delete(id);
+    }
+  }
+  while (tickets.size >= MAX_TICKETS) {
+    const oldest = tickets.keys().next().value;
+    if (oldest === undefined) break;
+    tickets.delete(oldest);
+  }
+}
 
 export function createActionTicket(input: {
   workspace_id: number;
@@ -19,6 +35,7 @@ export function createActionTicket(input: {
   params: Record<string, any>;
   summary: string;
 }): AiActionTicket {
+  sweepTickets();
   const ticketId = `act_${crypto.randomUUID().replace(/-/g, '')}`;
   const now = Date.now();
   const ticket: AiActionTicket = {
@@ -61,6 +78,10 @@ export async function confirmActionTicket(
   if (ticket.user_id !== userId) {
     return { success: false, error: 'You are not authorized to confirm this ticket' };
   }
+  if (confirming.has(ticketId)) {
+    return { success: false, error: 'Action is already being processed' };
+  }
+  confirming.add(ticketId);
   try {
     const result = await executeCrmTool(
       { workspace_id: ticket.workspace_id, user_id: ticket.user_id },
@@ -71,6 +92,8 @@ export async function confirmActionTicket(
     return { success: true, result };
   } catch (error: any) {
     return { success: false, error: error?.message || 'Tool execution failed' };
+  } finally {
+    confirming.delete(ticketId);
   }
 }
 

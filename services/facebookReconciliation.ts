@@ -310,24 +310,38 @@ export async function reconcileFacebookLeadForms(options?: {
         )
         .sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id));
 
+      let lastLeadError: string | null = null;
       for (const candidate of candidates) {
         result.leadsExamined++;
-        const normalized = normalizeFacebookLeadData(candidate.lead, mapping.mapping_config);
-        const creation = await createLeadFromFacebookData(
-          mapping.workspace_id,
-          candidate.id,
-          normalized,
-          mapping.mapping_config
-        );
+        try {
+          const normalized = normalizeFacebookLeadData(candidate.lead, mapping.mapping_config);
+          const creation = await createLeadFromFacebookData(
+            mapping.workspace_id,
+            candidate.id,
+            normalized,
+            mapping.mapping_config
+          );
 
-        if (creation.error) {
-          throw new Error(`Lead ${candidate.id}: ${creation.error}`);
-        }
+          if (creation.error) {
+            throw new Error(creation.error);
+          }
 
-        if (creation.created) {
-          result.leadsCreated++;
-        } else {
-          result.duplicatesSkipped++;
+          if (creation.created) {
+            result.leadsCreated++;
+          } else {
+            result.duplicatesSkipped++;
+          }
+        } catch (leadError) {
+          // A single bad lead must not stall the whole form — count it, record
+          // it, and still advance the checkpoint past it so later leads flow.
+          result.errors++;
+          lastLeadError = `Lead ${candidate.id}: ${String((leadError as Error).message || leadError).slice(0, 300)}`;
+          console.error('[Facebook Reconciliation] Skipping unprocessable lead', {
+            workspaceId: mapping.workspace_id,
+            formId: mapping.form_id,
+            leadId: candidate.id,
+            error: lastLeadError,
+          });
         }
 
         if (candidate.createdAtMs > checkpointMs) {
@@ -347,7 +361,7 @@ export async function reconcileFacebookLeadForms(options?: {
           lastSuccessAt: now,
         },
         stored?.log,
-        null
+        lastLeadError
       );
     } catch (error) {
       result.errors++;

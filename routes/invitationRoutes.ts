@@ -53,19 +53,16 @@ async function addInvitation(invitation: any): Promise<void> {
   const sanitized: any = { ...invitation };
   if (!sanitized.role) sanitized.role = 'member';
   if (sanitized.expires_at) sanitized.expires_at = toMySqlDatetime(sanitized.expires_at);
+  let response: ApiResponse<any> | undefined;
   try {
-    await workspaceInvitationsApi.createInvitation(sanitized);
-    return;
+    response = (await workspaceInvitationsApi.createInvitation(sanitized)) as ApiResponse<any>;
   } catch (primaryError) {
-    const fallbackPayload = JSON.stringify({ ...invitation, role: sanitized.role });
-    await webhookLogsApi.createWebhookLog({
-      workspace_id: Number(invitation.workspace_id),
-      lead_id: 0,
-      source: INVITATION_SOURCE,
-      event_id: String(invitation.token),
-      payload: fallbackPayload,
-      status: INVITATION_STATUS,
-    });
+    const reason = primaryError instanceof Error ? primaryError.message : 'Invitation could not be persisted';
+    throw new Error(reason);
+  }
+  if (!response || response.status !== 'success') {
+    const detail = (response as any)?.message || (response as any)?.error;
+    throw new Error(typeof detail === 'string' && detail.trim() ? detail : 'Invitation could not be persisted');
   }
 }
 

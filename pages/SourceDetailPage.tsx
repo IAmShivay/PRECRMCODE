@@ -397,7 +397,7 @@ export default function SourceDetailPage() {
         </div>
       </div>
 
-      <main className="max-w-6xl mx-auto px-6 py-8 space-y-6">
+      <div className="max-w-6xl mx-auto px-6 py-8 space-y-6">
         {/* Webhook URL Card */}
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-4">
@@ -680,7 +680,7 @@ ${customFields.map(f => `  <input type="${f.field_type === 'textarea' ? 'text' :
             </div>
           </div>
         </div>
-      </main>
+      </div>
 
       {/* Message Toast */}
       {message && (

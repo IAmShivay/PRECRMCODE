@@ -9,6 +9,20 @@ import type { InstagramConnectionView, InstagramConversation, InstagramConversat
 
 function message(error: unknown): string { return error instanceof Error ? error.message : 'Something went wrong. Please try again.'; }
 
+// Reads the workspace id out of the signed OAuth state JWT (payload only — the
+// server verifies the signature when completing the exchange).
+function workspaceIdFromState(state: string): number | null {
+  try {
+    const part = state.split('.')[1];
+    if (!part) return null;
+    const payload = JSON.parse(atob(part.replace(/-/g, '+').replace(/_/g, '/')));
+    const id = Number(payload?.workspaceId);
+    return Number.isFinite(id) && id > 0 ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 export default function InstagramIntegration() {
   const { currentWorkspace } = useAuth();
   const { access, error, errorStatus, retry } = useWorkspaceAccess(currentWorkspace?.id);
@@ -52,7 +66,11 @@ function InstagramWorkspace({ workspaceId, access }: { workspaceId: number; acce
         let config: InstagramConnectionView;
         if (code && state) {
           window.history.replaceState({}, '', window.location.pathname);
-          completion.current ??= instagramRequest<InstagramConnectionView>(workspaceId, 'oauth/complete', { method: 'POST', body: { code, state } });
+          // The signed state carries the workspace that initiated OAuth — the
+          // user may have switched workspaces while away at Meta. The server
+          // verifies the signature, so decoding here only routes the request.
+          const stateWorkspaceId = workspaceIdFromState(state) ?? workspaceId;
+          completion.current ??= instagramRequest<InstagramConnectionView>(stateWorkspaceId, 'oauth/complete', { method: 'POST', body: { code, state } });
           config = await completion.current;
         } else config = await instagramRequest<InstagramConnectionView>(workspaceId, 'connection', { signal: controller.signal });
         if (controller.signal.aborted) return;

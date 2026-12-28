@@ -51,7 +51,7 @@ export default function WebhookSources() {
         </div>
       </div>
 
-      <main className="max-w-4xl mx-auto px-6 py-8">
+      <div className="max-w-4xl mx-auto px-6 py-8">
         {/* Webhook URL Card */}
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-6 mb-6">
           <div className="flex items-center justify-between mb-4">
@@ -152,7 +152,7 @@ export default function WebhookSources() {
             View Webhook Logs
           </button>
         </div>
-      </main>
+      </div>
     </div>
   );
 }

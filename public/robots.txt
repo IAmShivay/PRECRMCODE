@@ -1,0 +1,9 @@
+User-agent: *
+Allow: /$
+Allow: /privacy
+Allow: /terms
+Allow: /support
+Allow: /contact
+Allow: /help
+Allow: /data-deletion
+Disallow: /

@@ -1,20 +1,10 @@
-import { Router, Request, Response } from 'express';
+import { Router, Response, NextFunction } from 'express';
 import { webhookLogsApi, customFieldsApi, leadsApi } from '../services/api.js';
 import { authMiddleware } from '../middleware/auth.js';
-import { workspaceAuthMiddleware } from '../middleware/workspaceAuth.js';
-import { adminOnlyMiddleware } from '../middleware/adminOnly.js';
 import { isVerifiedSuperAdmin } from '../utils/authHelpers.js';
 import { ApiResponse, AuthenticatedRequest, AuthErrorResponse } from '../types/index.js';
 
 const router: Router = Router();
-
-interface HealthResponse {
-  status: string;
-  message: string;
-  timestamp: string;
-  version: string;
-  middleware: boolean;
-}
 
 interface DatabaseDebugResponse {
   status: string;
@@ -39,32 +29,41 @@ interface CustomFieldsDebugResponse {
   error?: string;
 }
 
-router.get('/health', (_req: Request, res: Response<HealthResponse>): void => {
-  res.json({
-    status: 'ok',
-    message: 'Webhook server is running',
-    timestamp: new Date().toISOString(),
-    version: '2.0.0',
-    middleware: true,
-  });
-});
+// Every debug endpoint requires a verified super-admin. A public liveness probe
+// lives at GET /api/health outside this router.
+async function requireVerifiedSuperAdmin(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    if (!(await isVerifiedSuperAdmin(req.user?.id))) {
+      res.status(403).json({
+        success: false,
+        status: 'error',
+        error: 'Super admin privileges required',
+      });
+      return;
+    }
+    next();
+  } catch {
+    res.status(503).json({
+      success: false,
+      status: 'error',
+      error: 'Unable to verify super admin privileges',
+    });
+  }
+}
+
+router.use(authMiddleware, requireVerifiedSuperAdmin);
 
 router.get(
   '/database',
-  authMiddleware,
   async (
-    req: AuthenticatedRequest,
+    _req: AuthenticatedRequest,
     res: Response<DatabaseDebugResponse | AuthErrorResponse>
   ): Promise<void> => {
     try {
-      if (!(await isVerifiedSuperAdmin(req.user?.id))) {
-        res.status(403).json({
-          success: false,
-          status: 'error',
-          error: 'Super admin privileges required',
-        });
-        return;
-      }
       const response = await leadsApi.getLeads({ limit: 1 }) as ApiResponse<any[]>;
       const responseData: DatabaseDebugResponse = {
         status: 'ok',
@@ -86,9 +85,6 @@ router.get(
 
 router.get(
   '/webhook-logs/:workspaceId',
-  authMiddleware,
-  workspaceAuthMiddleware,
-  adminOnlyMiddleware,
   async (
     req: AuthenticatedRequest<{ workspaceId: string }>,
     res: Response<WebhookLogsDebugResponse | AuthErrorResponse>
@@ -136,9 +132,6 @@ router.get(
 
 router.get(
   '/custom-fields/:workspaceId',
-  authMiddleware,
-  workspaceAuthMiddleware,
-  adminOnlyMiddleware,
   async (
     req: AuthenticatedRequest<{ workspaceId: string }>,
     res: Response<CustomFieldsDebugResponse | AuthErrorResponse>

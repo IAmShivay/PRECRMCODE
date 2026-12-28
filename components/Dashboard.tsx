@@ -16,6 +16,7 @@ interface DashboardStats {
   wonDeals: number;
   sourcesCount: number;
   membersCount: number;
+  whatsappConnected: boolean;
   loading: boolean;
 }
 
@@ -69,6 +70,7 @@ const Dashboard: React.FC = () => {
     wonDeals: 0,
     sourcesCount: 0,
     membersCount: 0,
+    whatsappConnected: false,
     loading: true,
   });
   const [setupOpen, setSetupOpen] = useState(true);
@@ -86,20 +88,22 @@ const Dashboard: React.FC = () => {
     const headers = { Authorization: `Bearer ${token}` };
 
     try {
-      const [leadsRes, stagesRes, sourcesRes, dealsRes, membersRes] = await Promise.all([
+      const [leadsRes, stagesRes, sourcesRes, dealsRes, membersRes, waConfigRes] = await Promise.all([
         fetch(`${API_BASE_URL}/api/leads?workspace_id=${currentWorkspace.id}&limit=10000`, { headers }),
         fetch(`${API_BASE_URL}/api/deals/stages?workspace_id=${currentWorkspace.id}`, { headers }),
         fetch(`${API_BASE_URL}/api/sources/${currentWorkspace.id}`, { headers }),
         fetch(`${API_BASE_URL}/api/deals?workspace_id=${currentWorkspace.id}&limit=10000`, { headers }),
         fetch(`${API_BASE_URL}/api/workspaces/${currentWorkspace.id}/members`, { headers }),
+        fetch(`${API_BASE_URL}/api/whatsapp/${currentWorkspace.id}/config`, { headers }),
       ]);
 
-      const [leadsData, stagesData, sourcesData, dealsData, membersData] = await Promise.all([
+      const [leadsData, stagesData, sourcesData, dealsData, membersData, waConfigData] = await Promise.all([
         leadsRes.ok ? leadsRes.json() : null,
         stagesRes.ok ? stagesRes.json() : null,
         sourcesRes.ok ? sourcesRes.json() : null,
         dealsRes.ok ? dealsRes.json() : null,
         membersRes.ok ? membersRes.json() : null,
+        waConfigRes.ok ? waConfigRes.json() : null,
       ]);
 
       // Total leads
@@ -150,6 +154,10 @@ const Dashboard: React.FC = () => {
       const wonDeals = deals.filter((d: any) => d.stage === WON_STAGE).length;
       const openDeals = deals.filter((d: any) => d.stage !== WON_STAGE && d.stage !== LOST_STAGE).length;
       const membersCount = Array.isArray(membersData?.data) ? membersData.data.length : 0;
+      const waConfig = waConfigData?.data && typeof waConfigData.data === 'object' ? waConfigData.data : null;
+      const whatsappConnected = Boolean(
+        waConfig && waConfig.enabled !== false && (waConfig.connected || waConfig.phone_number_id)
+      );
 
       setStats({
         totalLeads,
@@ -160,6 +168,7 @@ const Dashboard: React.FC = () => {
         wonDeals,
         sourcesCount: sources.length,
         membersCount,
+        whatsappConnected,
         loading: false,
       });
     } catch (error) {
@@ -202,7 +211,7 @@ const Dashboard: React.FC = () => {
         { title: 'Capture your first lead', text: 'Add one by hand or let a source bring it in automatically.', cta: 'Open leads', href: '/leads', done: stats.totalLeads > 0 },
         { title: 'Open your first deal', text: 'Move a qualified lead into your pipeline and track it to won.', cta: 'Open deals', href: '/deals', done: stats.openDeals + stats.wonDeals > 0 },
         { title: 'Invite your team', text: 'Share the workspace so leads get answered faster.', cta: 'Invite members', href: '/settings', done: stats.membersCount > 1 },
-        { title: 'Connect WhatsApp', text: 'Reply to leads from the CRM on the channel they already use.', cta: 'Connect WhatsApp', href: '/whatsapp', done: false, optional: true },
+        { title: 'Connect WhatsApp', text: 'Reply to leads from the CRM on the channel they already use.', cta: 'Connect WhatsApp', href: '/whatsapp', done: stats.whatsappConnected, optional: true },
       ]
     : [];
   const requiredSteps = setupSteps.filter((step) => !step.optional);
@@ -282,7 +291,7 @@ const Dashboard: React.FC = () => {
       <div className="border-b border-gray-200 bg-white px-4 sm:px-6 lg:px-8 py-4">
         <h1 className="text-[15px] font-bold uppercase tracking-wide text-gray-800">Home</h1>
       </div>
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
         {currentWorkspace ? (
           <section className="mb-5 rounded-md border border-gray-200 bg-white p-5 sm:p-6" aria-label="Workspace">
             <div className="grid gap-6 lg:grid-cols-2">
@@ -536,7 +545,7 @@ const Dashboard: React.FC = () => {
             </div>
           )}
         </div>
-      </main>
+      </div>
 
       {/* Delete Workspace Confirmation Modal */}
       {workspaceToDelete && (

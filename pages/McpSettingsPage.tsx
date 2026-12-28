@@ -258,7 +258,7 @@ export default function McpSettingsPage() {
 
       <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-xs dark:border-slate-800 dark:bg-slate-900">
         <h3 className="mb-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
-          Available MCP Tools & Actions ({tools.length || 11})
+          Available MCP Tools & Actions ({tools.length || 17})
         </h3>
         <p className="mb-4 text-xs text-slate-500 dark:text-slate-400">
           The following standard CRM tools are exposed to connected AI assistants. Mutating actions require confirmation.
@@ -279,6 +279,12 @@ export default function McpSettingsPage() {
                 { name: 'verify_email', description: 'Validate deliverability via Reoon Verifier', security_level: 'mutating_low' },
                 { name: 'send_whatsapp_message', description: 'Queue WhatsApp outbound message via Meta API', security_level: 'mutating_high' },
                 { name: 'log_activity', description: 'Record notes, meetings or calls for leads', security_level: 'mutating_low' },
+                { name: 'search_customers', description: 'Search customers by name, email or phone', security_level: 'read_only' },
+                { name: 'get_customer_details', description: 'Fetch a customer profile with deals and contacts', security_level: 'read_only' },
+                { name: 'get_deal_associations', description: 'List contacts and leads linked to a deal', security_level: 'read_only' },
+                { name: 'list_pipeline_stages', description: 'List pipeline stages for a workspace', security_level: 'read_only' },
+                { name: 'list_custom_fields', description: 'List custom field definitions for leads and deals', security_level: 'read_only' },
+                { name: 'list_notifications', description: 'List recent workspace notifications for the user', security_level: 'read_only' },
               ]
           ).map((t: any) => (
             <div

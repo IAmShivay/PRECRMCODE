@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { SparklesIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { SparklesIcon } from '@heroicons/react/24/outline';
 import { useAuth } from '../../contexts/AuthContext';
 import { AiChatWindow } from './AiChatWindow';
 

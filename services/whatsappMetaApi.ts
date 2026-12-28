@@ -1,6 +1,8 @@
 import crypto from 'crypto';
 
-const META_GRAPH_VERSION = String(process.env.WHATSAPP_GRAPH_API_VERSION || 'v21.0').trim();
+const META_GRAPH_VERSION = String(
+  process.env.WHATSAPP_GRAPH_API_VERSION || process.env.META_GRAPH_API_VERSION || 'v26.0'
+).trim();
 const META_GRAPH_BASE = `https://graph.facebook.com/${META_GRAPH_VERSION}`;
 
 export interface MetaSendTemplateInput {
@@ -66,6 +68,7 @@ export async function sendWhatsAppTextMessage(input: {
         type: 'text',
         text: { preview_url: false, body },
       }),
+      signal: AbortSignal.timeout(20000),
     });
 
     const data = (await response.json()) as Record<string, unknown>;
@@ -147,6 +150,7 @@ export async function sendWhatsAppTemplateMessage(
         type: 'template',
         template,
       }),
+      signal: AbortSignal.timeout(20000),
     });
 
     const data = (await response.json()) as Record<string, unknown>;
@@ -200,6 +204,7 @@ export async function listWhatsAppMessageTemplates(
   try {
     const response = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(20000),
     });
     const data = (await response.json()) as Record<string, unknown>;
 

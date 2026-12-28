@@ -140,6 +140,9 @@ tasksRouter.get('/', authMiddleware, workspaceAuthMiddleware, async (req: Req, r
   try {
     const workspaceId = workspaceOf(req);
     const mine = String(req.query.scope || 'mine') === 'mine';
+    if (!mine && req.userRole !== 'admin' && req.userRole !== 'owner' && req.userRole !== 'manager') {
+      return fail(res, 403, 'Only admins and managers can view all workspace tasks');
+    }
     const result: any = await tasksApi.list(
       {
         workspace_id: workspaceId,

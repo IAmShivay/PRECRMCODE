@@ -58,7 +58,7 @@ async function request(url: URL, options: RequestInit = {}): Promise<GraphResult
 }
 
 function graph(path: string, token: string, params: Record<string, string> = {}, body?: unknown, method = body ? 'POST' : 'GET') {
-  const version = process.env.INSTAGRAM_GRAPH_API_VERSION || 'v26.0';
+  const version = process.env.INSTAGRAM_GRAPH_API_VERSION || process.env.META_GRAPH_API_VERSION || 'v26.0';
   const url = new URL(`https://graph.instagram.com/${version}/${path}`);
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   return request(url, {
@@ -74,6 +74,12 @@ async function getConnection(workspaceId: number): Promise<Connection | null> {
 
 async function saveConnection(connection: Connection): Promise<void> {
   await writeIntegrationRecord(SOURCE, CONFIG, connection.workspace_id, `ig_ws_${connection.workspace_id}`, connection);
+  // Account->workspace index so webhooks can resolve a tenant without scanning
+  // every workspace's connection records.
+  await writeIntegrationRecord(SOURCE, CONFIG, connection.workspace_id, `ig_acc_${connection.account_id}`, {
+    workspace_id: connection.workspace_id,
+    account_id: connection.account_id,
+  });
 }
 
 export async function getInstagramConnection(workspaceId: number): Promise<InstagramConnectionView> {
@@ -190,7 +196,7 @@ export function instagramReplyTarget(accountId: string, messages: InstagramMessa
 
 async function readMessages(connection: Connection, conversationId: string): Promise<InstagramMessagePage> {
   const result = await graph(encodeURIComponent(conversationId), decryptConfigSecret(connection.access_token_enc), {
-    fields: 'id,participants,messages.limit(20){id,created_time,from,to,message}',
+    fields: 'id,participants,messages.limit(100){id,created_time,from,to,message}',
   });
   const participants = result.participants?.data || [];
   if (!participants.some((person: { id: string }) => String(person.id) === connection.account_id)) {
@@ -233,12 +239,14 @@ export async function deleteInstagramUserData(userId: string): Promise<void> {
 
 export async function receiveInstagramWebhook(body: Record<string, unknown>): Promise<void> {
   if (body.object !== 'instagram' || !Array.isArray(body.entry)) return;
-  const ids = new Set(body.entry.map(entry => String(entry?.id || '')));
-  const rows = await readIntegrationRecords(SOURCE, CONFIG);
-  for (const row of rows) {
-    const connection = parseIntegrationPayload<Connection>(row);
-    if (ids.has(connection.account_id)) {
-      await writeIntegrationRecord(SOURCE, ACTIVITY, connection.workspace_id, `ig_activity_${connection.workspace_id}`, { last_webhook_at: new Date().toISOString() });
+  const ids = [...new Set(body.entry.map(entry => String(entry?.id || '')).filter(Boolean))];
+  for (const accountId of ids) {
+    // Resolve the owning workspace via the per-account index record instead of
+    // scanning every tenant's connection.
+    const rows = await readIntegrationRecords(SOURCE, CONFIG, undefined, `ig_acc_${accountId}`).catch(() => []);
+    const workspaceId = rows.length ? Number(parseIntegrationPayload<{ workspace_id: number }>(rows[0]!).workspace_id) : NaN;
+    if (Number.isFinite(workspaceId) && workspaceId > 0) {
+      await writeIntegrationRecord(SOURCE, ACTIVITY, workspaceId, `ig_activity_${workspaceId}`, { last_webhook_at: new Date().toISOString() });
     }
   }
 }

@@ -14,43 +14,110 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
 }) => {
   const isUser = message.role === 'user';
 
+  const escapeHtml = (s: string) =>
+    s
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
+  const renderInline = (line: string) =>
+    escapeHtml(line)
+      .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+
+  const isTableRow = (line: string) => {
+    const trimmed = line.trim();
+    return trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length > 1;
+  };
+  const isSeparatorRow = (line: string) =>
+    isTableRow(line) && /^\|?[\s:|-]+\|?$/.test(line.trim()) && line.includes('-');
+  const splitCells = (line: string) =>
+    line.trim().replace(/^\||\|$/g, '').split('|').map((cell) => cell.trim());
+
   const renderContent = (content: string) => {
     const lines = content.split('\n');
-    return lines.map((line, idx) => {
+    const out: React.ReactNode[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+
+      // Markdown table: header row followed by a |---| separator row.
+      if (isTableRow(line) && i + 1 < lines.length && isSeparatorRow(lines[i + 1])) {
+        const header = splitCells(line);
+        i += 2;
+        const rows: string[][] = [];
+        while (i < lines.length && isTableRow(lines[i])) {
+          rows.push(splitCells(lines[i]));
+          i++;
+        }
+        i--;
+        out.push(
+          <div key={i} className="my-1.5 overflow-x-auto">
+            <table className="w-full border-collapse text-left">
+              <thead>
+                <tr>
+                  {header.map((cell, ci) => (
+                    <th
+                      key={ci}
+                      className="border-b border-slate-300 px-1.5 py-0.5 font-semibold dark:border-slate-600"
+                      dangerouslySetInnerHTML={{ __html: renderInline(cell) }}
+                    />
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row, ri) => (
+                  <tr key={ri}>
+                    {row.map((cell, ci) => (
+                      <td
+                        key={ci}
+                        className="border-b border-slate-100 px-1.5 py-0.5 align-top dark:border-slate-800"
+                        dangerouslySetInnerHTML={{ __html: renderInline(cell) }}
+                      />
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+        continue;
+      }
+
       const isBullet = line.trim().startsWith('- ');
       const isHeader = line.trim().startsWith('### ') || line.trim().startsWith('## ');
-
-      const formatted = line.replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+      const formatted = renderInline(line);
 
       if (isHeader) {
-        return (
+        out.push(
           <h4
-            key={idx}
+            key={i}
             className="my-1.5 font-semibold text-slate-900 dark:text-slate-100"
             dangerouslySetInnerHTML={{ __html: formatted.replace(/^#+\s*/, '') }}
           />
         );
-      }
-      if (isBullet) {
-        return (
+      } else if (isBullet) {
+        out.push(
           <li
-            key={idx}
+            key={i}
             className="ml-4 list-disc text-slate-700 dark:text-slate-300"
             dangerouslySetInnerHTML={{ __html: formatted.replace(/^-\s*/, '') }}
           />
         );
+      } else if (!line.trim()) {
+        out.push(<div key={i} className="h-1.5" />);
+      } else {
+        out.push(
+          <p
+            key={i}
+            className="my-0.5 leading-relaxed"
+            dangerouslySetInnerHTML={{ __html: formatted }}
+          />
+        );
       }
-      if (!line.trim()) {
-        return <div key={idx} className="h-1.5" />;
-      }
-      return (
-        <p
-          key={idx}
-          className="my-0.5 leading-relaxed"
-          dangerouslySetInnerHTML={{ __html: formatted }}
-        />
-      );
-    });
+    }
+    return out;
   };
 
   return (
@@ -79,8 +146,10 @@ export const ChatMessageItem: React.FC<ChatMessageItemProps> = ({
           {renderContent(message.content)}
         </div>
 
-        {message.actionTicket && (
-          <ToolActionCard ticket={message.actionTicket} onResolved={onActionResolved} />
+        {(message.actionTickets ?? (message.actionTicket ? [message.actionTicket] : [])).map(
+          (ticket) => (
+            <ToolActionCard key={ticket.ticket_id} ticket={ticket} onResolved={onActionResolved} />
+          )
         )}
 
         {message.timestamp && (

@@ -12,16 +12,14 @@
     "build:server": "tsc -p tsconfig.server.json"
   },
   "dependencies": {
-    "@google/genai": "^2.31.0",
     "@heroicons/react": "^2.2.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "cloudinary": "^2.11.0",
     "cors": "^2.8.5",
-    "crypto-js": "^4.2.0",
     "dotenv": "^17.2.3",
     "express": "^5.2.1",
     "jsonwebtoken": "^9.0.2",
-    "nodemailer": "^8.0.1",
+    "nodemailer": "^11.4.1",
     "react": "^19.2.3",
     "react-dom": "^19.2.3",
     "react-router-dom": "^7.12.0",
@@ -31,7 +29,6 @@
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
-    "@types/crypto-js": "^4.2.2",
     "@types/express": "^5.0.1",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^22.14.0",

@@ -2,10 +2,21 @@ import { chromium } from 'playwright';
 import fs from 'node:fs';
 import path from 'node:path';
 
+// Guard: this script registers real users/workspaces via the running API.
+// Require explicit opt-in and a configurable base URL (default local dev).
+const E2E_BASE_URL = process.env.E2E_BASE_URL || 'http://localhost:3006';
+const E2E_APP_URL = process.env.E2E_APP_URL || 'http://localhost:3000';
+if (process.env.E2E_ALLOW_LIVE_DB !== '1') {
+  throw new Error(
+    'Refusing to run: this E2E mutates the database behind the running server. ' +
+    'Set E2E_ALLOW_LIVE_DB=1 (and E2E_BASE_URL if targeting a non-local instance).'
+  );
+}
+
 async function run() {
   console.log('[E2E] Registering test user and workspace...');
   const email = `mcp_playwright_${Date.now()}@example.com`;
-  const regRes = await fetch('http://localhost:3006/api/users', {
+  const regRes = await fetch(`${E2E_BASE_URL}/api/users`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -20,7 +31,7 @@ async function run() {
   const token = regJson.data.token;
   const user = regJson.data.user;
 
-  const wsRes = await fetch('http://localhost:3006/api/workspaces', {
+  const wsRes = await fetch(`${E2E_BASE_URL}/api/workspaces`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -65,7 +76,7 @@ async function run() {
   );
 
   console.log('[E2E] Navigating to Dashboard...');
-  await page.goto('http://localhost:3000/dashboard', { waitUntil: 'networkidle' });
+  await page.goto(`${E2E_APP_URL}/dashboard`, { waitUntil: 'networkidle' });
   await page.waitForTimeout(1500);
 
   console.log('[E2E] Verifying floating AI Chatbot button...');
@@ -92,7 +103,7 @@ async function run() {
   await page.waitForTimeout(5000);
 
   console.log('[E2E] Navigating to MCP Settings Page...');
-  await page.goto('http://localhost:3000/settings/mcp', { waitUntil: 'networkidle' });
+  await page.goto(`${E2E_APP_URL}/settings/mcp`, { waitUntil: 'networkidle' });
   await page.waitForSelector('text=Model Context Protocol (MCP) Connector', { timeout: 10000 });
   await page.waitForTimeout(1500);
 
@@ -131,8 +142,8 @@ async function run() {
     fs.copyFileSync(latestVideo, targetVideo);
     console.log('[E2E] Video saved to:', targetVideo);
 
-    const artifactDir = 'C:\\Users\\USER\\.gemini\\antigravity-cli\\brain\\3a75232d-0467-4638-a0f7-9e25481e27a1';
-    if (fs.existsSync(artifactDir)) {
+    const artifactDir = process.env.E2E_ARTIFACT_DIR || '';
+    if (artifactDir && fs.existsSync(artifactDir)) {
       const artifactVideo = path.join(artifactDir, 'ai-chatbot-mcp-e2e.webm');
       fs.copyFileSync(latestVideo, artifactVideo);
       console.log('[E2E] Video copied to artifact directory:', artifactVideo);

@@ -7,7 +7,7 @@ export async function readIntegrationRecords(source: string, status: string, wor
   for (let page = 1; page <= 1000; page++) {
     const result = await webhookLogsApi.getWebhookLogs({
       source, status, workspace_id: workspaceId, event_id: eventId,
-      page, limit: 100, sort: 'id', order: 'asc', cache: 'no-store',
+      page, limit: 100, sort: 'id', order: 'desc', cache: 'no-store',
     }) as ApiResponse<WebhookLog[]>;
     if (result.status !== 'success' || !Array.isArray(result.data)) {
       throw new Error('Unable to read integration settings');

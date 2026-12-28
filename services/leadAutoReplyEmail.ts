@@ -1,6 +1,7 @@
 import dns from 'dns';
 import net from 'net';
 import nodemailer from 'nodemailer';
+import { Agent, fetch as undiciFetch, type Response as UndiciResponse } from 'undici';
 import { webhookLogsApi } from './api.js';
 import { ApiResponse, WebhookLog } from '../types/index.js';
 import { decryptConfigSecret, encryptConfigSecret } from './secureConfigCrypto.js';
@@ -822,31 +823,76 @@ function isPrivateIpv4(ip: string): boolean {
   return false;
 }
 
+function parseIpv6Hextets(rawIp: string): number[] | null {
+  let normalized = rawIp;
+  const lastColon = normalized.lastIndexOf(':');
+  if (lastColon === -1) return null;
+  const tail = normalized.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const v4 = tail.split('.').map((part) => Number(part));
+    if (v4.length !== 4 || v4.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
+      return null;
+    }
+    const hi = (((v4[0] ?? 0) << 8) | (v4[1] ?? 0)).toString(16);
+    const lo = (((v4[2] ?? 0) << 8) | (v4[3] ?? 0)).toString(16);
+    normalized = `${normalized.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = normalized.split('::');
+  if (halves.length > 2) return null;
+  const parsePart = (part: string | undefined): string[] =>
+    part ? part.split(':') : [];
+  const left = parsePart(halves[0]);
+  const right = halves.length === 2 ? parsePart(halves[1]) : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  if (halves.length === 2 && left.length + right.length > 7) return null;
+
+  const missing = 8 - left.length - right.length;
+  const groups = [...left, ...Array<string>(missing).fill('0'), ...right];
+  if (groups.length !== 8) return null;
+  const hextets: number[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) return null;
+    hextets.push(parseInt(group, 16));
+  }
+  return hextets;
+}
+
 function isPrivateOrReservedIp(rawIp: string): boolean {
   const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0] || '';
   const family = net.isIP(ip);
   if (family === 4) return isPrivateIpv4(ip);
   if (family !== 6) return true;
 
-  if (ip === '::' || ip === '::1') return true;
-  if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA fc00::/7
-  if (/^fe[89ab]/.test(ip)) return true; // Link-local fe80::/10
-  if (/^fe[c-f]/.test(ip)) return true; // Deprecated site-local fec0::/10
-  if (ip.startsWith('ff')) return true; // Multicast ff00::/8
+  const hextets = parseIpv6Hextets(ip);
+  if (!hextets) return true;
+  const [h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0, h5 = 0, h6 = 0, h7 = 0] = hextets;
 
-  const mappedDotted = ip.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
-  if (mappedDotted && mappedDotted[1]) {
-    return isPrivateIpv4(mappedDotted[1]);
+  if (hextets.every((part) => part === 0)) return true; // ::
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0 && h6 === 0 && h7 === 1) {
+    return true; // ::1
   }
-  const mappedHex = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
-  if (mappedHex && mappedHex[1] && mappedHex[2]) {
-    const hi = parseInt(mappedHex[1], 16);
-    const lo = parseInt(mappedHex[2], 16);
-    return isPrivateIpv4(`${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`);
+  if ((h0 & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
+  if ((h0 & 0xffc0) === 0xfe80) return true; // Link-local fe80::/10
+  if ((h0 & 0xffc0) === 0xfec0) return true; // Deprecated site-local fec0::/10
+  if ((h0 & 0xff00) === 0xff00) return true; // Multicast ff00::/8
+
+  // IPv4-mapped ::ffff:0:0/96 — validate the embedded IPv4 address.
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0xffff) {
+    return isPrivateIpv4(`${(h6 >> 8) & 255}.${h6 & 255}.${(h7 >> 8) & 255}.${h7 & 255}`);
   }
-  if (ip.startsWith('0:0:0:0:0:0:0:')) {
-    return true;
-  }
+  // Deprecated IPv4-compatible ::/96.
+  if (h0 === 0 && h1 === 0 && h2 === 0 && h3 === 0 && h4 === 0 && h5 === 0) return true;
+  // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48.
+  if (h0 === 0x0064 && h1 === 0xff9b) return true;
+  // 6to4 2002::/16.
+  if (h0 === 0x2002) return true;
+  // Teredo 2001::/32.
+  if (h0 === 0x2001 && h1 === 0x0000) return true;
+  // 6bone 3ffe::/16.
+  if (h0 === 0x3ffe) return true;
+  // Documentation range 2001:db8::/32.
+  if (h0 === 0x2001 && h1 === 0x0db8) return true;
   return false;
 }
 
@@ -867,15 +913,22 @@ function isLocalOrPrivateHostname(hostname: string): boolean {
   return false;
 }
 
-export async function assertSafePublicHttpsUrl(url: string): Promise<URL> {
+interface PinnedAttachmentTarget {
+  url: URL;
+  address: string;
+  family: 4 | 6;
+}
+
+async function resolveSafeAttachmentTarget(url: string): Promise<PinnedAttachmentTarget> {
   ensureHttpsAttachmentUrl(url);
   const parsed = new URL(url);
   const cleanHost = String(parsed.hostname || '').replace(/^\[|\]$/g, '');
-  if (net.isIP(cleanHost) !== 0) {
+  const literalFamily = net.isIP(cleanHost);
+  if (literalFamily === 4 || literalFamily === 6) {
     if (isPrivateOrReservedIp(cleanHost)) {
       throw new LeadEmailError(`Attachment URL host is not allowed: ${url}`, false);
     }
-    return parsed;
+    return { url: parsed, address: cleanHost, family: literalFamily };
   }
 
   let records: dns.LookupAddress[];
@@ -893,7 +946,34 @@ export async function assertSafePublicHttpsUrl(url: string): Promise<URL> {
       throw new LeadEmailError(`Attachment URL resolved to a disallowed address: ${cleanHost}`, false);
     }
   }
-  return parsed;
+
+  // Pin the validated address so the connection cannot be redirected by a second DNS answer.
+  const chosen = records[0];
+  if (!chosen) {
+    throw new LeadEmailError(`Attachment URL host could not be resolved: ${cleanHost}`, false);
+  }
+  return {
+    url: parsed,
+    address: chosen.address,
+    family: chosen.family === 6 ? 6 : 4,
+  };
+}
+
+export async function assertSafePublicHttpsUrl(url: string): Promise<URL> {
+  return (await resolveSafeAttachmentTarget(url)).url;
+}
+
+function createPinnedAttachmentDispatcher(target: PinnedAttachmentTarget): Agent {
+  const pinnedLookup = (_hostname: string, options: any, callback: any): void => {
+    const done = typeof options === 'function' ? options : callback;
+    const opts = typeof options === 'object' && options ? options : {};
+    if (opts.all) {
+      done(null, [{ address: target.address, family: target.family }]);
+    } else {
+      done(null, target.address, target.family);
+    }
+  };
+  return new Agent({ connect: { lookup: pinnedLookup } });
 }
 
 function inferMimeFromFilename(filename: string): string | null {
@@ -1419,124 +1499,139 @@ async function fetchAttachmentWithLimits(
 ): Promise<PreparedAttachment> {
   const MAX_REDIRECTS = 3;
   let currentUrl = attachment.url;
-  let response: globalThis.Response | null = null;
+  let response: UndiciResponse | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+  let dispatcher: Agent | null = null;
 
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    await assertSafePublicHttpsUrl(currentUrl);
+  try {
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      const target = await resolveSafeAttachmentTarget(currentUrl);
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), ATTACHMENT_TIMEOUT_MS);
+      const controller = new AbortController();
+      timeoutId = setTimeout(() => controller.abort(), ATTACHMENT_TIMEOUT_MS);
+      dispatcher = createPinnedAttachmentDispatcher(target);
 
-    try {
-      response = await fetch(currentUrl, {
-        method: 'GET',
-        redirect: 'manual',
-        signal: controller.signal,
-      });
-    } catch (error) {
-      clearTimeout(timeoutId);
-      if (isRetryableNetworkError(error)) {
-        throw new LeadEmailError('Attachment fetch failed due to network error', true);
+      let hopResponse: UndiciResponse;
+      try {
+        hopResponse = await undiciFetch(target.url, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          dispatcher,
+        });
+      } catch (error) {
+        if (isRetryableNetworkError(error)) {
+          throw new LeadEmailError('Attachment fetch failed due to network error', true);
+        }
+        throw new LeadEmailError('Attachment fetch failed', false);
       }
+
+      if (
+        hopResponse.status === 301 ||
+        hopResponse.status === 302 ||
+        hopResponse.status === 303 ||
+        hopResponse.status === 307 ||
+        hopResponse.status === 308
+      ) {
+        const location = hopResponse.headers.get('location');
+        await hopResponse.body?.cancel().catch(() => {});
+        clearTimeout(timeoutId);
+        timeoutId = null;
+        await dispatcher.destroy().catch(() => {});
+        dispatcher = null;
+
+        if (!location) {
+          throw new LeadEmailError(`Attachment redirect missing Location header for ${attachment.filename}`, false);
+        }
+        if (hop === MAX_REDIRECTS) {
+          throw new LeadEmailError(`Attachment URL exceeded maximum redirects for ${attachment.filename}`, false);
+        }
+        currentUrl = new URL(location, currentUrl).toString();
+        continue;
+      }
+
+      // Keep the abort timer and pinned dispatcher alive until the body has been read.
+      response = hopResponse;
+      break;
+    }
+
+    if (!response) {
       throw new LeadEmailError('Attachment fetch failed', false);
     }
 
-    clearTimeout(timeoutId);
-
-    if (
-      response.status === 301 ||
-      response.status === 302 ||
-      response.status === 303 ||
-      response.status === 307 ||
-      response.status === 308
-    ) {
-      const location = response.headers.get('location');
-      if (!location) {
-        throw new LeadEmailError(`Attachment redirect missing Location header for ${attachment.filename}`, false);
-      }
-      if (hop === MAX_REDIRECTS) {
-        throw new LeadEmailError(`Attachment URL exceeded maximum redirects for ${attachment.filename}`, false);
-      }
-      currentUrl = new URL(location, currentUrl).toString();
-      continue;
+    if (!response.ok) {
+      const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+      throw new LeadEmailError(
+        `Attachment URL returned ${response.status} for ${attachment.filename}`,
+        retryable
+      );
     }
 
-    break;
-  }
+    const contentLengthHeader = Number(response.headers.get('content-length') || 0);
+    if (Number.isFinite(contentLengthHeader) && contentLengthHeader > ATTACHMENT_MAX_BYTES) {
+      throw new LeadEmailError(
+        `Attachment ${attachment.filename} exceeds max size of ${ATTACHMENT_MAX_BYTES} bytes`,
+        false
+      );
+    }
 
-  if (!response) {
-    throw new LeadEmailError('Attachment fetch failed', false);
-  }
+    const body = response.body;
+    if (!body) {
+      throw new LeadEmailError(`Attachment ${attachment.filename} returned an empty response body`, false);
+    }
 
-  if (!response.ok) {
-    const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-    throw new LeadEmailError(
-      `Attachment URL returned ${response.status} for ${attachment.filename}`,
-      retryable
-    );
-  }
+    const reader = body.getReader();
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
 
-  const contentLengthHeader = Number(response.headers.get('content-length') || 0);
-  if (Number.isFinite(contentLengthHeader) && contentLengthHeader > ATTACHMENT_MAX_BYTES) {
-    throw new LeadEmailError(
-      `Attachment ${attachment.filename} exceeds max size of ${ATTACHMENT_MAX_BYTES} bytes`,
-      false
-    );
-  }
-
-  const body = response.body;
-  if (!body) {
-    throw new LeadEmailError(`Attachment ${attachment.filename} returned an empty response body`, false);
-  }
-
-  const reader = body.getReader();
-  const chunks: Buffer[] = [];
-  let totalBytes = 0;
-
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      totalBytes += value.byteLength;
-      if (totalBytes > ATTACHMENT_MAX_BYTES) {
-        throw new LeadEmailError(
-          `Attachment ${attachment.filename} exceeds max size of ${ATTACHMENT_MAX_BYTES} bytes`,
-          false
-        );
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value) continue;
+        totalBytes += value.byteLength;
+        if (totalBytes > ATTACHMENT_MAX_BYTES) {
+          throw new LeadEmailError(
+            `Attachment ${attachment.filename} exceeds max size of ${ATTACHMENT_MAX_BYTES} bytes`,
+            false
+          );
+        }
+        chunks.push(Buffer.from(value));
       }
-      chunks.push(Buffer.from(value));
+    } catch (error) {
+      if (error instanceof LeadEmailError) {
+        throw error;
+      }
+      throw new LeadEmailError(`Attachment download failed for ${attachment.filename}`, true);
+    } finally {
+      reader.releaseLock();
     }
-  } catch (error) {
-    if (error instanceof LeadEmailError) {
-      throw error;
+
+    const contentTypeHeader =
+      String(response.headers.get('content-type') || '')
+        .split(';')
+        .at(0)
+        ?.trim()
+        .toLowerCase() || '';
+    const inferredMime = inferMimeFromFilename(attachment.filename);
+    const contentType = contentTypeHeader || inferredMime || undefined;
+
+    if (!contentType || !ALLOWED_ATTACHMENT_MIME_TYPES.has(contentType)) {
+      throw new LeadEmailError(
+        `Attachment ${attachment.filename} has unsupported MIME type (${contentType || 'unknown'})`,
+        false
+      );
     }
-    throw new LeadEmailError(`Attachment download failed for ${attachment.filename}`, true);
+
+    return {
+      filename: attachment.filename,
+      content: Buffer.concat(chunks),
+      contentType,
+    };
   } finally {
-    reader.releaseLock();
+    if (timeoutId) clearTimeout(timeoutId);
+    if (dispatcher) await dispatcher.destroy().catch(() => {});
   }
-
-  const contentTypeHeader =
-    String(response.headers.get('content-type') || '')
-      .split(';')
-      .at(0)
-      ?.trim()
-      .toLowerCase() || '';
-  const inferredMime = inferMimeFromFilename(attachment.filename);
-  const contentType = contentTypeHeader || inferredMime || undefined;
-
-  if (!contentType || !ALLOWED_ATTACHMENT_MIME_TYPES.has(contentType)) {
-    throw new LeadEmailError(
-      `Attachment ${attachment.filename} has unsupported MIME type (${contentType || 'unknown'})`,
-      false
-    );
-  }
-
-  return {
-    filename: attachment.filename,
-    content: Buffer.concat(chunks),
-    contentType,
-  };
 }
 
 async function resolveTemplateAttachments(

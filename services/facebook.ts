@@ -11,16 +11,17 @@ import { ApiResponse, WebhookLog } from '../types/index.js';
 import { getDefaultStatusIdForWorkspace } from '../utils/leadHelpers.js';
 import { verifyEmail as verifyEmailAPI, isEmailValid } from './emailVerifier.js';
 import { formatMySqlDateTimeUtc, validatePhone } from '../lib/validation.js';
-import { deleteIntegrationRecords, parseIntegrationPayload, readIntegrationRecords } from './metaIntegrationStore.js';
+import { deleteIntegrationRecords, parseIntegrationPayload, readIntegrationRecords, writeIntegrationRecord } from './metaIntegrationStore.js';
 
-const FACEBOOK_GRAPH_API_VERSION = process.env.FACEBOOK_GRAPH_API_VERSION || 'v21.0';
+const FACEBOOK_GRAPH_API_VERSION = process.env.FACEBOOK_GRAPH_API_VERSION || process.env.META_GRAPH_API_VERSION || 'v26.0';
 const FACEBOOK_APP_ID = process.env.FACEBOOK_APP_ID || '';
 const FACEBOOK_APP_SECRET = process.env.FACEBOOK_APP_SECRET || '';
 function getFacebookStateSecret(): string {
   return process.env.FACEBOOK_STATE_SECRET?.trim() || getJwtSecret();
 }
-const FACEBOOK_TOKEN_ENCRYPTION_SECRET =
-  process.env.FACEBOOK_TOKEN_ENCRYPTION_KEY || process.env.JWT_SECRET || '';
+function getFacebookTokenEncryptionSecret(): string {
+  return process.env.FACEBOOK_TOKEN_ENCRYPTION_KEY || process.env.JWT_SECRET || '';
+}
 
 // Debug logging (only log presence, not values)
 if (process.env.NODE_ENV !== 'production') {
@@ -230,8 +231,15 @@ function deriveAesKey(secret: string): Buffer | null {
 }
 
 function encryptTokenIfPossible(token: string): string {
-  const key = deriveAesKey(FACEBOOK_TOKEN_ENCRYPTION_SECRET);
-  if (!key) return token;
+  const key = deriveAesKey(getFacebookTokenEncryptionSecret());
+  if (!key) {
+    if (process.env.NODE_ENV === 'production') {
+      throw new Error(
+        'Facebook token encryption is not configured. Set FACEBOOK_TOKEN_ENCRYPTION_KEY or JWT_SECRET before storing tokens.'
+      );
+    }
+    return token;
+  }
 
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
@@ -245,7 +253,7 @@ function decryptTokenIfPossible(stored: string): string {
   const value = String(stored || '');
   if (!value.startsWith('enc:')) return value;
 
-  const key = deriveAesKey(FACEBOOK_TOKEN_ENCRYPTION_SECRET);
+  const key = deriveAesKey(getFacebookTokenEncryptionSecret());
   if (!key) {
     throw new Error('Missing FACEBOOK_TOKEN_ENCRYPTION_KEY/JWT_SECRET for decrypting token');
   }
@@ -270,7 +278,12 @@ interface FacebookStatePayload {
   userId: number;
   nonce: string;
   returnTo?: string;
+  issuedAt?: number;
 }
+
+const FACEBOOK_OAUTH_STATE_SOURCE = 'facebook_oauth';
+const FACEBOOK_OAUTH_STATE_STATUS = 'fb_oauth_state';
+const FACEBOOK_OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
 
 interface FacebookAuthStatePayload {
   action: 'login' | 'signup';
@@ -379,21 +392,68 @@ function decodeState(state: string): FacebookStatePayload {
   return payload;
 }
 
-export function createFacebookStateToken(workspaceId: number, userId: number, returnTo?: string): string {
+export async function createFacebookStateToken(workspaceId: number, userId: number, returnTo?: string): Promise<string> {
   const rt = String(returnTo ?? '').trim();
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const issuedAt = Date.now();
+
+  // Persist the nonce server-side so the state is bound to this workspace/user and
+  // can only be consumed once (single-use replay protection).
+  await writeIntegrationRecord(
+    FACEBOOK_OAUTH_STATE_SOURCE,
+    FACEBOOK_OAUTH_STATE_STATUS,
+    workspaceId,
+    `fb_state_${nonce}`,
+    { workspaceId, userId, expiresAt: issuedAt + FACEBOOK_OAUTH_STATE_TTL_MS }
+  );
+
   const payload: FacebookStatePayload = {
     workspaceId,
     userId,
-    nonce: crypto.randomBytes(16).toString('hex'),
+    nonce,
+    issuedAt,
     ...(rt && rt.length <= 512 ? { returnTo: rt } : {}),
   };
   return encodeState(payload);
 }
 
-export function verifyFacebookStateToken(
+export async function verifyFacebookStateToken(
   state: string
-): { workspaceId: number; userId: number; returnTo?: string } {
+): Promise<{ workspaceId: number; userId: number; returnTo?: string }> {
   const payload = decodeState(state);
+
+  const issuedAt = Number(payload.issuedAt || 0);
+  if (!Number.isFinite(issuedAt) || issuedAt <= 0 || Date.now() - issuedAt > FACEBOOK_OAUTH_STATE_TTL_MS) {
+    throw new Error('Expired OAuth state');
+  }
+
+  // Consume the server-side nonce: it must exist, match the workspace/user it was
+  // issued for, and be unexpired. It is deleted on use so a replayed state fails.
+  const rows = await readIntegrationRecords(
+    FACEBOOK_OAUTH_STATE_SOURCE,
+    FACEBOOK_OAUTH_STATE_STATUS,
+    payload.workspaceId,
+    `fb_state_${payload.nonce}`
+  );
+  const record = rows.find((row) => {
+    if (Number(row.workspace_id) !== payload.workspaceId) return false;
+    const stored = parseIntegrationPayload<{ userId?: number; expiresAt?: number }>(row);
+    const expiresAt = Number(stored?.expiresAt || 0);
+    return Number(stored?.userId) === payload.userId && expiresAt > Date.now();
+  });
+  if (!record) {
+    throw new Error('OAuth state already used or expired');
+  }
+
+  try {
+    await deleteIntegrationRecords([record]);
+  } catch (error) {
+    console.warn('[Facebook OAuth] Failed to consume OAuth state nonce', {
+      workspaceId: payload.workspaceId,
+      error: (error as Error).message,
+    });
+  }
+
   return { workspaceId: payload.workspaceId, userId: payload.userId, returnTo: payload.returnTo };
 }
 
@@ -584,9 +644,14 @@ export async function exchangeCodeForUserAccessToken(
     code,
   });
 
-  const url = `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}/oauth/access_token?${params.toString()}`;
+  const url = `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}/oauth/access_token`;
 
-  const response = await fetch(url, { method: 'GET' });
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+    signal: AbortSignal.timeout(20000),
+  });
   const data = (await response.json()) as FacebookOAuthResponse;
 
   if (!response.ok || !data?.access_token) {
@@ -626,8 +691,13 @@ export async function exchangeForLongLivedUserAccessToken(
     fb_exchange_token: shortLivedUserAccessToken,
   });
 
-  const url = `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}/oauth/access_token?${params.toString()}`;
-  const response = await fetch(url, { method: 'GET' });
+  const url = `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}/oauth/access_token`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+    signal: AbortSignal.timeout(20000),
+  });
   const data = (await response.json()) as FacebookOAuthResponse;
 
   if (!response.ok || !data?.access_token) {
@@ -645,25 +715,9 @@ export async function exchangeForLongLivedUserAccessToken(
   };
 }
 
-export async function getFacebookConnection(
-  workspaceId: number,
-  userId: number
-): Promise<FacebookConnection | null> {
-  const eventId = buildConnectionEventId(workspaceId, userId);
-  const response = (await webhookLogsApi.getWebhookLogs({
-    workspace_id: workspaceId,
-    status: FACEBOOK_CONNECTION_STATUS,
-    event_id: eventId,
-  })) as ApiResponse<WebhookLog[]>;
-
-  if (response.status !== 'success' || !response.data || response.data.length === 0) {
-    return null;
-  }
-
-  const log = Array.isArray(response.data) ? response.data[0] : (response.data as any);
-
+function parseFacebookConnectionLog(log: any): FacebookConnection | null {
   try {
-    const payload = JSON.parse(log.payload || '{}') as FacebookConnection;
+    const payload = JSON.parse(log?.payload || '{}') as FacebookConnection;
     if (!payload || !payload.access_token) {
       return null;
     }
@@ -672,6 +726,42 @@ export async function getFacebookConnection(
   } catch {
     return null;
   }
+}
+
+export async function getFacebookConnection(
+  workspaceId: number,
+  userId: number
+): Promise<FacebookConnection | null> {
+  const eventId = buildConnectionEventId(workspaceId, userId);
+  const response = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
+    workspace_id: workspaceId,
+    status: FACEBOOK_CONNECTION_STATUS,
+    event_id: eventId,
+  })) as ApiResponse<WebhookLog[]>;
+
+  const ownLogs = response.status === 'success' && response.data
+    ? (Array.isArray(response.data) ? response.data : [response.data])
+    : [];
+  const own = ownLogs.map(parseFacebookConnectionLog).find(Boolean);
+  if (own) return own;
+
+  // The connection is a workspace-level integration: if this user did not
+  // connect it themselves, fall back to whichever teammate's connection exists
+  // so the whole team shares one Meta grant.
+  const all = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
+    workspace_id: workspaceId,
+    status: FACEBOOK_CONNECTION_STATUS,
+  })) as ApiResponse<WebhookLog[]>;
+  if (all.status !== 'success' || !all.data) return null;
+  const logs = (Array.isArray(all.data) ? all.data : [all.data])
+    .sort((a: any, b: any) => Date.parse(b.updated_at || b.created_at || 0) - Date.parse(a.updated_at || a.created_at || 0));
+  for (const log of logs) {
+    const connection = parseFacebookConnectionLog(log);
+    if (connection) return connection;
+  }
+  return null;
 }
 
 export async function saveFacebookConnection(
@@ -694,19 +784,24 @@ export async function saveFacebookConnection(
   };
 
   const existing = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
     workspace_id: workspaceId,
     status: FACEBOOK_CONNECTION_STATUS,
-    event_id: eventId,
   })) as ApiResponse<WebhookLog[]>;
 
   if (existing.status === 'success' && existing.data && existing.data.length > 0) {
-    const log = Array.isArray(existing.data) ? existing.data[0] : (existing.data as any);
+    // One connection per workspace — refresh whichever record already exists
+    // (prefer this user's own row so reconnecting as the same user stays stable).
+    const logs = (Array.isArray(existing.data) ? existing.data : [existing.data]) as any[];
+    const log = logs.find((entry) => entry.event_id === eventId) || logs[0];
+    const existingPayload = parseFacebookConnectionLog(log);
+    if (existingPayload?.created_at) connection.created_at = existingPayload.created_at;
     await webhookLogsApi.updateWebhookLog(log.id, {
       workspace_id: workspaceId,
       lead_id: 0,
       source: 'facebook',
       source_old: 'facebook',
-      event_id: eventId,
+      event_id: log.event_id || eventId,
       payload: JSON.stringify(connection),
       status: FACEBOOK_CONNECTION_STATUS,
     });
@@ -840,7 +935,31 @@ function stringifyForLog(value: unknown): string {
   }
 }
 
-let graphRateLimitedUntil = 0;
+// Per-token circuit breaker: a rate limit on one tenant's token must not pause
+// Graph calls for every other tenant.
+const graphRateLimitedUntilByToken = new Map<string, number>();
+const GRAPH_RATE_LIMIT_MAP_MAX = 5000;
+
+function graphRateLimitKey(accessToken: string): string {
+  return crypto.createHash('sha256').update(String(accessToken || '')).digest('hex').slice(0, 32);
+}
+
+function isGraphRateLimited(accessToken: string): boolean {
+  const until = graphRateLimitedUntilByToken.get(graphRateLimitKey(accessToken)) || 0;
+  return Date.now() < until;
+}
+
+function markGraphRateLimited(accessToken: string): void {
+  const now = Date.now();
+  for (const [key, until] of graphRateLimitedUntilByToken) {
+    if (until <= now) graphRateLimitedUntilByToken.delete(key);
+  }
+  if (graphRateLimitedUntilByToken.size >= GRAPH_RATE_LIMIT_MAP_MAX) {
+    const oldest = graphRateLimitedUntilByToken.keys().next().value;
+    if (oldest !== undefined) graphRateLimitedUntilByToken.delete(oldest);
+  }
+  graphRateLimitedUntilByToken.set(graphRateLimitKey(accessToken), now + 60 * 60 * 1000);
+}
 
 export class FacebookRateLimitError extends Error {
   constructor() { super('Facebook API rate limit reached. Background sync is paused for one hour.'); }
@@ -852,18 +971,24 @@ async function makeGraphApiRequest(
   method: 'GET' | 'POST' = 'GET',
   body?: any
 ): Promise<any> {
-  if (Date.now() < graphRateLimitedUntil) throw new FacebookRateLimitError();
-  const url = `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}${endpoint}`;
-  const params = new URLSearchParams();
-  params.append('access_token', accessToken);
-  const joiner = url.includes('?') ? '&' : '?';
-  const fullUrl = `${url}${joiner}${params.toString()}`;
+  if (isGraphRateLimited(accessToken)) throw new FacebookRateLimitError();
+  let fullUrl: string;
+  if (endpoint.startsWith('http')) {
+    // paging.next URLs embed access_token — strip it since we send the Bearer header.
+    const parsed = new URL(endpoint);
+    parsed.searchParams.delete('access_token');
+    fullUrl = parsed.toString();
+  } else {
+    fullUrl = `https://graph.facebook.com/${FACEBOOK_GRAPH_API_VERSION}${endpoint}`;
+  }
 
   const options: RequestInit = {
     method,
     headers: {
       'Content-Type': 'application/json',
+      Authorization: `Bearer ${accessToken}`,
     },
+    signal: AbortSignal.timeout(20000),
   };
 
   const requestOptions: RequestInit =
@@ -900,7 +1025,7 @@ async function makeGraphApiRequest(
   });
   if (!response.ok || data.error) {
     if (response.status === 429 || [4, 17, 32, 613].includes(Number(data.error?.code))) {
-      graphRateLimitedUntil = Date.now() + 60 * 60 * 1000;
+      markGraphRateLimited(accessToken);
       throw new FacebookRateLimitError();
     }
     console.error(
@@ -916,11 +1041,24 @@ async function makeGraphApiRequest(
   return data;
 }
 
+async function fetchAllGraphData(endpoint: string, accessToken: string, maxPages = 25): Promise<any[]> {
+  const items: any[] = [];
+  let next: string | undefined = endpoint;
+  let fetched = 0;
+  while (next && fetched < maxPages) {
+    const data = await makeGraphApiRequest(next, accessToken, 'GET');
+    items.push(...(Array.isArray(data?.data) ? data.data : []));
+    next = data?.paging?.next;
+    fetched += 1;
+  }
+  return items;
+}
+
 export async function getFacebookPages(
   accessToken: string
 ): Promise<FacebookPage[]> {
-  const data = await makeGraphApiRequest('/me/accounts?fields=id,name,access_token', accessToken, 'GET');
-  const pages: FacebookPage[] = (data.data || []).map((page: any) => ({
+  const data = await fetchAllGraphData('/me/accounts?fields=id,name,access_token&limit=100', accessToken);
+  const pages: FacebookPage[] = data.map((page: any) => ({
     id: page.id,
     name: page.name,
     access_token: page.access_token,
@@ -932,12 +1070,11 @@ export async function getFacebookForms(
   pageId: string,
   pageAccessToken: string
 ): Promise<FacebookForm[]> {
-  const data = await makeGraphApiRequest(
-    `/${pageId}/leadgen_forms`,
-    pageAccessToken,
-    'GET'
+  const data = await fetchAllGraphData(
+    `/${pageId}/leadgen_forms?limit=100`,
+    pageAccessToken
   );
-  const forms: FacebookForm[] = (data.data || []).map((form: any) => ({
+  const forms: FacebookForm[] = data.map((form: any) => ({
     id: form.id,
     name: form.name || form.id,
   }));
@@ -1006,6 +1143,7 @@ export interface FacebookFormMapping {
   page_id: string;
   form_id: string;
   form_name?: string;
+  page_access_token?: string;
   mapping_config: {
     coreFields: Record<string, string>; // Facebook field name -> CRM core field (name, email, phone, company, notes)
     customFields: Array<{
@@ -1087,6 +1225,15 @@ function buildMappingEventId(workspaceId: number, userId: number, formId: string
   return `fb_form_${workspaceId}_${userId}_${formId}`;
 }
 
+function parseFacebookMappingLog(log: any): FacebookFormMapping | null {
+  try {
+    const payload = JSON.parse(log?.payload || '{}') as FacebookFormMapping;
+    return payload && payload.mapping_config ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function getFacebookFormMapping(
   workspaceId: number,
   userId: number,
@@ -1094,26 +1241,32 @@ export async function getFacebookFormMapping(
 ): Promise<FacebookFormMapping | null> {
   const eventId = buildMappingEventId(workspaceId, userId, formId);
   const response = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
     workspace_id: workspaceId,
     status: FACEBOOK_MAPPING_STATUS,
     event_id: eventId,
   })) as ApiResponse<WebhookLog[]>;
 
-  if (response.status !== 'success' || !response.data || response.data.length === 0) {
-    return null;
-  }
+  const ownLogs = response.status === 'success' && response.data
+    ? (Array.isArray(response.data) ? response.data : [response.data])
+    : [];
+  const own = ownLogs.map(parseFacebookMappingLog).find(Boolean);
+  if (own) return own;
 
-  const log = Array.isArray(response.data) ? response.data[0] : (response.data as any);
-
-  try {
-    const payload = JSON.parse(log.payload || '{}') as FacebookFormMapping;
-    if (!payload || !payload.mapping_config) {
-      return null;
-    }
-    return payload;
-  } catch {
-    return null;
+  // Mappings are shared across the workspace — look up by form regardless of
+  // which teammate created them.
+  const all = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
+    workspace_id: workspaceId,
+    status: FACEBOOK_MAPPING_STATUS,
+  })) as ApiResponse<WebhookLog[]>;
+  if (all.status !== 'success' || !all.data) return null;
+  const logs = Array.isArray(all.data) ? all.data : [all.data];
+  for (const log of logs) {
+    const payload = parseFacebookMappingLog(log);
+    if (payload && String(payload.form_id) === String(formId)) return payload;
   }
+  return null;
 }
 
 export async function saveFacebookFormMapping(
@@ -1122,7 +1275,8 @@ export async function saveFacebookFormMapping(
   pageId: string,
   formId: string,
   mappingConfig: FacebookFormMapping['mapping_config'],
-  formName?: string
+  formName?: string,
+  pageAccessToken?: string
 ): Promise<FacebookFormMapping> {
   const eventId = buildMappingEventId(workspaceId, userId, formId);
   const now = new Date().toISOString();
@@ -1155,23 +1309,42 @@ export async function saveFacebookFormMapping(
     updated_at: now,
   };
 
+  // Page access tokens obtained via a long-lived user token do not expire — store
+  // the token (encrypted) so lead sync keeps working after the 60-day user token dies.
+  if (pageAccessToken) {
+    mapping.page_access_token = encryptTokenIfPossible(pageAccessToken);
+  }
+
+  // One mapping per form across the workspace — update whichever record exists
+  // for this form (prefer this user's own) so a second admin edits the shared
+  // mapping instead of creating a duplicate.
   const existing = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
     workspace_id: workspaceId,
     status: FACEBOOK_MAPPING_STATUS,
-    event_id: eventId,
   })) as ApiResponse<WebhookLog[]>;
 
-  if (existing.status === 'success' && existing.data && existing.data.length > 0) {
-    const log = Array.isArray(existing.data) ? existing.data[0] : (existing.data as any);
-    const existingMapping = JSON.parse(log.payload || '{}') as FacebookFormMapping;
-    mapping.created_at = existingMapping.created_at || now;
+  const existingLog = (() => {
+    if (existing.status !== 'success' || !existing.data) return null;
+    const logs = (Array.isArray(existing.data) ? existing.data : [existing.data]) as any[];
+    return logs.find((entry) => entry.event_id === eventId) ||
+      logs.find((entry) => String(parseFacebookMappingLog(entry)?.form_id || '') === String(formId)) || null;
+  })();
 
-    await webhookLogsApi.updateWebhookLog(log.id, {
+  if (existingLog) {
+    const existingMapping = parseFacebookMappingLog(existingLog);
+    if (existingMapping?.user_id) mapping.user_id = Number(existingMapping.user_id);
+    mapping.created_at = existingMapping?.created_at || now;
+    if (!pageAccessToken && existingMapping?.page_access_token) {
+      mapping.page_access_token = existingMapping.page_access_token;
+    }
+
+    await webhookLogsApi.updateWebhookLog(existingLog.id, {
       workspace_id: workspaceId,
       lead_id: 0,
       source: 'facebook',
       source_old: 'facebook',
-      event_id: eventId,
+      event_id: existingLog.event_id || eventId,
       payload: JSON.stringify(mapping),
       status: FACEBOOK_MAPPING_STATUS,
     });
@@ -1204,19 +1377,21 @@ export async function deleteFacebookFormMapping(
   const mapping = await getFacebookFormMapping(workspaceId, userId, formId);
   const eventId = buildMappingEventId(workspaceId, userId, formId);
   const response = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
     workspace_id: workspaceId,
     status: FACEBOOK_MAPPING_STATUS,
-    event_id: eventId,
   })) as ApiResponse<WebhookLog[]>;
 
   if (response.status === 'success' && response.data && response.data.length > 0) {
-    const log = Array.isArray(response.data) ? response.data[0] : (response.data as any);
-    await webhookLogsApi.deleteWebhookLog(log.id);
+    const logs = (Array.isArray(response.data) ? response.data : [response.data]) as any[];
+    const log = logs.find((entry) => entry.event_id === eventId) ||
+      logs.find((entry) => String(parseFacebookMappingLog(entry)?.form_id || '') === String(formId));
+    if (log) await webhookLogsApi.deleteWebhookLog(log.id);
   }
 
   if (mapping) {
     try {
-      await removeFacebookMappingIndexEntry(workspaceId, userId, mapping.page_id, mapping.form_id);
+      await removeFacebookMappingIndexEntry(workspaceId, Number(mapping.user_id || userId), mapping.page_id, mapping.form_id);
     } catch {
     }
   }
@@ -1498,6 +1673,7 @@ export async function getFacebookMappingIndex(
 ): Promise<FacebookMappingIndex | null> {
   const eventId = buildMappingIndexEventId(pageId, formId);
   const response = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
     status: FACEBOOK_MAPPING_INDEX_STATUS,
     event_id: eventId,
     limit: 1,
@@ -1560,6 +1736,7 @@ export async function upsertFacebookMappingIndexEntry(mapping: FacebookFormMappi
   const eventId = buildMappingIndexEventId(mapping.page_id, mapping.form_id);
   const now = new Date().toISOString();
   const existing = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
     status: FACEBOOK_MAPPING_INDEX_STATUS,
     event_id: eventId,
     limit: 1,
@@ -1627,6 +1804,7 @@ export async function removeFacebookMappingIndexEntry(
 ): Promise<void> {
   const eventId = buildMappingIndexEventId(pageId, formId);
   const existing = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
     status: FACEBOOK_MAPPING_INDEX_STATUS,
     event_id: eventId,
     limit: 1,
@@ -1665,6 +1843,7 @@ export async function getFacebookMappingsForPageForm(
   if (index?.mappings?.length) return index.mappings;
 
   const response = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
     status: FACEBOOK_MAPPING_STATUS,
     limit: 500,
   })) as ApiResponse<WebhookLog[]>;
@@ -1716,6 +1895,7 @@ export async function getFacebookMappingsForPageForm(
 
 export async function getFacebookMappingsForPage(pageId: string): Promise<FacebookFormMapping[]> {
   const response = (await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
     status: FACEBOOK_MAPPING_STATUS,
     limit: 1000,
   })) as ApiResponse<WebhookLog[]>;
@@ -1788,6 +1968,7 @@ async function ensureFacebookLeadSource(workspaceId: number): Promise<string> {
 
   try {
     const existingSources = await webhookLogsApi.getWebhookLogs({
+    cache: 'no-store',
       workspace_id: workspaceId,
       status: 'source_registry',
       event_id: sourceEventId,
@@ -2215,6 +2396,59 @@ export interface FacebookLeadJobPayload {
   mappingConfig: FacebookFormMapping['mapping_config'];
 }
 
+async function getStoredPageTokenForMapping(mapping: FacebookFormMapping | null): Promise<string> {
+  if (!mapping?.page_access_token) return '';
+  try {
+    return decryptTokenIfPossible(mapping.page_access_token);
+  } catch {
+    return '';
+  }
+}
+
+export async function getStoredFacebookPageToken(
+  workspaceId: number,
+  userId: number,
+  formId: string
+): Promise<string> {
+  const mapping = await getFacebookFormMapping(workspaceId, userId, formId).catch(() => null);
+  return getStoredPageTokenForMapping(mapping);
+}
+
+async function fetchFreshPageToken(
+  connection: FacebookConnection | null,
+  workspaceId: number,
+  userId: number,
+  pageId: string,
+  mapping: FacebookFormMapping | null,
+  formId?: string
+): Promise<string> {
+  if (!connection?.access_token) {
+    throw new Error('Facebook connection not found');
+  }
+  const pages = await getFacebookPages(connection.access_token);
+  const page = pages.find((p) => p.id === pageId);
+  if (!page?.access_token) {
+    throw new Error('Page not found or access token unavailable');
+  }
+  // Persist the fresh page token so future syncs do not depend on the user token.
+  if (mapping && formId) {
+    try {
+      await saveFacebookFormMapping(
+        workspaceId,
+        userId,
+        pageId,
+        formId,
+        mapping.mapping_config,
+        mapping.form_name,
+        page.access_token
+      );
+    } catch {
+      // Best effort — a failed token refresh save must not break lead processing.
+    }
+  }
+  return page.access_token;
+}
+
 export async function processFacebookLeadJob(payload: FacebookLeadJobPayload): Promise<void> {
   logFacebookSyncInfo('Processing lead sync job', {
     workspaceId: payload.workspaceId,
@@ -2224,22 +2458,47 @@ export async function processFacebookLeadJob(payload: FacebookLeadJobPayload): P
     leadgenId: payload.leadgenId,
   });
 
-  const connection = await getFacebookConnection(payload.workspaceId, payload.userId);
-  if (!connection?.access_token) {
-    throw new Error('Facebook connection not found');
-  }
+  const mapping = payload.formId
+    ? await getFacebookFormMapping(payload.workspaceId, payload.userId, payload.formId)
+    : null;
+  const storedPageToken = await getStoredPageTokenForMapping(mapping);
 
-  let accessToken = connection.access_token;
+  let leadData: any;
   if (payload.pageId) {
-    const pages = await getFacebookPages(connection.access_token);
-    const page = pages.find((p) => p.id === payload.pageId);
-    if (!page?.access_token) {
-      throw new Error('Page not found or access token unavailable');
+    if (storedPageToken) {
+      try {
+        leadData = await getFacebookLeadData(payload.leadgenId, storedPageToken);
+      } catch {
+        const connection = await getFacebookConnection(payload.workspaceId, payload.userId);
+        const refreshed = await fetchFreshPageToken(
+          connection,
+          payload.workspaceId,
+          payload.userId,
+          payload.pageId,
+          mapping,
+          payload.formId
+        );
+        leadData = await getFacebookLeadData(payload.leadgenId, refreshed);
+      }
+    } else {
+      const connection = await getFacebookConnection(payload.workspaceId, payload.userId);
+      const token = await fetchFreshPageToken(
+        connection,
+        payload.workspaceId,
+        payload.userId,
+        payload.pageId,
+        mapping,
+        payload.formId
+      );
+      leadData = await getFacebookLeadData(payload.leadgenId, token);
     }
-    accessToken = page.access_token;
+  } else {
+    const connection = await getFacebookConnection(payload.workspaceId, payload.userId);
+    if (!connection?.access_token) {
+      throw new Error('Facebook connection not found');
+    }
+    leadData = await getFacebookLeadData(payload.leadgenId, connection.access_token);
   }
-
-  const leadData = await getFacebookLeadData(payload.leadgenId, accessToken);
   const normalized = normalizeFacebookLeadData(leadData, payload.mappingConfig);
   const result = await createLeadFromFacebookData(
     payload.workspaceId,
@@ -2281,23 +2540,39 @@ export interface FacebookImportJobPayload {
 export async function processFacebookImportJobBatch(
   payload: FacebookImportJobPayload
 ): Promise<{ done: boolean; nextAfter?: string; stats: FacebookImportJobPayload['stats'] }> {
-  const connection = await getFacebookConnection(payload.workspaceId, payload.userId);
-  if (!connection?.access_token) {
-    throw new Error('Facebook connection not found');
+  const mapping = await getFacebookFormMapping(payload.workspaceId, payload.userId, payload.formId);
+  const storedPageToken = await getStoredPageTokenForMapping(mapping);
+
+  let pageToken = storedPageToken;
+  let response: { data: any[]; paging?: { cursors?: { after?: string }; next?: string } };
+  try {
+    if (!pageToken) {
+      const connection = await getFacebookConnection(payload.workspaceId, payload.userId);
+      pageToken = await fetchFreshPageToken(
+        connection,
+        payload.workspaceId,
+        payload.userId,
+        payload.pageId,
+        mapping,
+        payload.formId
+      );
+    }
+    response = await getFacebookFormLeads(payload.formId, pageToken, payload.batchSize, payload.after);
+  } catch (firstError) {
+    if (!storedPageToken) throw firstError;
+    // Stored token may have been revoked — refresh once via the user token.
+    const connection = await getFacebookConnection(payload.workspaceId, payload.userId);
+    pageToken = await fetchFreshPageToken(
+      connection,
+      payload.workspaceId,
+      payload.userId,
+      payload.pageId,
+      mapping,
+      payload.formId
+    );
+    response = await getFacebookFormLeads(payload.formId, pageToken, payload.batchSize, payload.after);
   }
 
-  const pages = await getFacebookPages(connection.access_token);
-  const page = pages.find((p) => p.id === payload.pageId);
-  if (!page?.access_token) {
-    throw new Error('Page not found or access token unavailable');
-  }
-
-  const response = await getFacebookFormLeads(
-    payload.formId,
-    page.access_token,
-    payload.batchSize,
-    payload.after
-  );
   const leads = response.data || [];
   if (leads.length === 0) {
     return { done: true, stats: payload.stats };
@@ -2307,7 +2582,10 @@ export async function processFacebookImportJobBatch(
     payload.stats.processed++;
     try {
       const leadgenId = fbLead.id;
-      const fullLeadData = await getFacebookLeadData(leadgenId, page.access_token);
+      // getFacebookFormLeads already requests field_data — only re-fetch when absent.
+      const fullLeadData = Array.isArray(fbLead?.field_data)
+        ? fbLead
+        : await getFacebookLeadData(leadgenId, pageToken);
       const normalized = normalizeFacebookLeadData(fullLeadData, payload.mappingConfig);
 
       // createLeadFromFacebookData now handles duplicate checking internally

@@ -94,6 +94,41 @@ const RUN_STYLE: Record<BotRun['status'], string> = {
 };
 const VARIABLES = ['{{lead.name}}', '{{lead.email}}', '{{lead.phone}}', '{{deal.name}}', '{{deal.value}}', '{{deal.stage}}'];
 
+// Rewrites goto.step targets (including gotos nested inside condition results)
+// whenever step indices shift, so delete/move doesn't corrupt jumps.
+const remapGotoHandlers = (handlers: any[], mapIndex: (i: number) => number): any[] =>
+  (Array.isArray(handlers) ? handlers : []).map((handler) => {
+    const params = { ...(handler?.params || {}) } as Record<string, any>;
+    if (handler?.handler === 'goto') {
+      const target = Number(params.step);
+      if (Number.isInteger(target)) params.step = mapIndex(target);
+    }
+    if (Array.isArray(params.result)) params.result = remapGotoHandlers(params.result, mapIndex);
+    return { ...handler, params };
+  });
+
+const remapGotoTargets = (script: BotStep[], mapIndex: (i: number) => number): BotStep[] =>
+  script.map((step) => ({
+    ...step,
+    question: remapGotoHandlers(step.question || [], mapIndex),
+    answer: remapGotoHandlers(step.answer || [], mapIndex),
+    finish: remapGotoHandlers(step.finish || [], mapIndex),
+  }));
+
+// Renders a run cursor as readable "block/step" text instead of raw JSON.
+const formatRunCursor = (value: unknown): string => {
+  if (!value) return '-';
+  try {
+    const cursor = typeof value === 'string' ? JSON.parse(value) : value;
+    const block = String(cursor?.block ?? '?');
+    const step = cursor?.step ?? '?';
+    const handler = Number(cursor?.handlerIndex);
+    return `block ${block}, step ${step}${Number.isFinite(handler) && handler > 0 ? `, handler ${handler}` : ''}`;
+  } catch {
+    return String(value);
+  }
+};
+
 const csv = (value: unknown) => (Array.isArray(value) ? value.join(', ') : '');
 const fromCsv = (value: string) => value.split(',').map((v) => v.trim()).filter(Boolean);
 const str = (value: unknown) => String(value ?? '');
@@ -324,7 +359,7 @@ const HandlerEditor: React.FC<{ handler: BotHandler; onChange: (handler: BotHand
         )}
 
         {handler.handler === 'wait_answer' && (
-          <p className="text-xs text-gray-500">Pauses the bot until the contact replies. The run status becomes &quot;waiting&quot; until a reply arrives (Phase C).</p>
+          <p className="text-xs text-gray-500">Pauses the bot until the contact replies. The run status becomes &quot;waiting&quot; until a reply arrives.</p>
         )}
 
         {handler.handler === 'stop' && (
@@ -454,7 +489,15 @@ const BotBuilderPage: React.FC = () => {
   const setBlock = (stepIndex: number, block: BotBlockType, handlers: BotHandler[]) =>
     setEditing((current) => (current ? { ...current, script: current.script.map((step, i) => (i === stepIndex ? { ...step, [block]: handlers } : step)) } : current));
   const addStep = () => setEditing((current) => (current ? { ...current, script: [...current.script, emptyStep()] } : current));
-  const removeStep = (index: number) => setEditing((current) => (current ? { ...current, script: current.script.filter((_, i) => i !== index) } : current));
+  const removeStep = (index: number) =>
+    setEditing((current) => {
+      if (!current) return current;
+      const script = remapGotoTargets(
+        current.script.filter((_, i) => i !== index),
+        (i) => (i === index ? Math.min(i, Math.max(0, current.script.length - 2)) : i > index ? i - 1 : i)
+      );
+      return { ...current, script };
+    });
   const moveStep = (index: number, delta: number) =>
     setEditing((current) => {
       if (!current) return current;
@@ -463,7 +506,12 @@ const BotBuilderPage: React.FC = () => {
       const next = [...current.script];
       const [removed] = next.splice(index, 1);
       next.splice(target, 0, removed as BotStep);
-      return { ...current, script: next };
+      const script = remapGotoTargets(next, (i) => {
+        if (i === index) return target;
+        if (index < target) return i > index && i <= target ? i - 1 : i;
+        return i >= target && i < index ? i + 1 : i;
+      });
+      return { ...current, script };
     });
 
   const submit = async () => {
@@ -487,6 +535,7 @@ const BotBuilderPage: React.FC = () => {
 
   const remove = async () => {
     if (!editing?.id) return;
+    if (!window.confirm(`Delete bot "${editing.name || 'Untitled bot'}"? This cannot be undone.`)) return;
     try {
       await deleteBot(workspaceId, editing.id);
       addToast('success', 'Bot deleted');
@@ -582,7 +631,7 @@ const BotBuilderPage: React.FC = () => {
                     <td className="whitespace-nowrap px-4 py-2.5 text-gray-600">{run.run_at}</td>
                     <td className="px-4 py-2.5 text-gray-900">{botName(run.bot_id)}</td>
                     <td className="whitespace-nowrap px-4 py-2.5 text-gray-600">{run.entity_type} #{run.entity_id}</td>
-                    <td className="whitespace-nowrap px-4 py-2.5 font-mono text-xs text-gray-600">{run.cursor}</td>
+                    <td className="whitespace-nowrap px-4 py-2.5 font-mono text-xs text-gray-600">{formatRunCursor(run.cursor)}</td>
                     <td className="px-4 py-2.5"><span className={`rounded px-1.5 py-0.5 text-xs font-semibold ${RUN_STYLE[run.status] || RUN_STYLE.stopped}`}>{run.status}</span></td>
                     <td className="px-4 py-2.5 text-gray-600">{run.error || run.result}</td>
                   </tr>

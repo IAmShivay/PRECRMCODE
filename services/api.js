@@ -3,11 +3,11 @@
 const getAuthToken = () => {
   // Server-side: use environment variable
   if (typeof window === 'undefined') {
-    const token = process.env.API_KEY || process.env.GEMINI_API_KEY;
+    const token = process.env.API_KEY || process.env.NOCODE_API_KEY;
 
     if (!token) {
       const message =
-        '[NoCodeBackend] Missing API key. Set API_KEY (preferred) or GEMINI_API_KEY in your server environment.';
+        '[NoCodeBackend] Missing API key. Set API_KEY (preferred) or NOCODE_API_KEY in your server environment.';
       // Fail loudly in development so misconfiguration is obvious
       if (process.env.NODE_ENV !== 'production') {
         console.error(message);
@@ -39,6 +39,8 @@ const ENABLE_NOCODE_LOGS = String(process.env.NOCODE_LOGS || '').toLowerCase() =
 // The live database Swagger document uses this API host. Keep it configurable
 // so a provider endpoint change does not require another application release.
 const NOCODE_API_BASE_URL = String(process.env.NOCODE_API_BASE_URL || 'https://api.nocodebackend.com').replace(/\/+$/, '');
+// NoCodeBackend instance id — must come from the environment.
+const NOCODE_INSTANCE = String(process.env.NOCODE_INSTANCE || '54182_scraft_crm_database').trim();
 
 const cacheTtlEnv = Number.parseInt(process.env.API_CACHE_TTL_MS || '', 10);
 const cacheMaxEnv = Number.parseInt(process.env.API_CACHE_MAX_ENTRIES || '', 10);
@@ -152,7 +154,7 @@ function isRetryableHttpStatus(status) {
 
 // NoCodeBackend retired POST /search/:table; filter with GET /read/:table query params instead.
 async function readMatching(table, filters = {}) {
-  const query = new URLSearchParams({ Instance: '54182_scraft_crm_database' });
+  const query = new URLSearchParams({ Instance: NOCODE_INSTANCE });
   const entries = Object.entries(filters).filter(([, value]) => value !== undefined && value !== null && value !== '');
   entries.forEach(([key, value]) => query.append(key, String(value)));
   const response = await apiRequest(`/read/${table}?${query.toString()}`, { cache: 'no-store' });
@@ -352,13 +354,13 @@ export const leadsApi = {
     // This ensures we get all leads and can properly filter by deleted_at value
 
     const queryString = queryParams.toString();
-    const endpoint = `/read/leads?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/leads?Instance=${NOCODE_INSTANCE}${queryString ? `&${queryString}` : ''}`;
 
     return apiRequest(endpoint);
   },
 
   async getLeadById(id) {
-    return apiRequest(`/read/leads/${id}?Instance=54182_scraft_crm_database`);
+    return apiRequest(`/read/leads/${id}?Instance=${NOCODE_INSTANCE}`);
   },
 
   async searchLeads(searchParams) {
@@ -366,7 +368,7 @@ export const leadsApi = {
   },
 
   async createLead(lead) {
-    const endpoint = `/create/leads?Instance=54182_scraft_crm_database`;
+    const endpoint = `/create/leads?Instance=${NOCODE_INSTANCE}`;
     
     // Debug logging
     if (ENABLE_NOCODE_LOGS) {
@@ -384,14 +386,14 @@ export const leadsApi = {
   },
 
   async updateLead(id, lead) {
-    return apiRequest(`/update/leads/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/leads/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: lead,
     });
   },
 
   async deleteLead(id) {
-    return apiRequest(`/delete/leads/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/leads/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -404,31 +406,31 @@ export const leadStatusesApi = {
     if (workspaceId) queryParams.append('workspace_id', workspaceId.toString());
 
     const queryString = queryParams.toString();
-    const endpoint = `/read/lead_statuses?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/lead_statuses?Instance=${NOCODE_INSTANCE}${queryString ? `&${queryString}` : ''}`;
 
     return apiRequest(endpoint);
   },
 
   async getStatusById(id) {
-    return apiRequest(`/read/lead_statuses/${id}?Instance=54182_scraft_crm_database`);
+    return apiRequest(`/read/lead_statuses/${id}?Instance=${NOCODE_INSTANCE}`);
   },
 
   async createStatus(status) {
-    return apiRequest(`/create/lead_statuses?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/lead_statuses?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: status,
     });
   },
 
   async updateStatus(id, status) {
-    return apiRequest(`/update/lead_statuses/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/lead_statuses/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: status,
     });
   },
 
   async deleteStatus(id) {
-    return apiRequest(`/delete/lead_statuses/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/lead_statuses/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -437,7 +439,7 @@ export const leadStatusesApi = {
 // ============ LEAD ACTIVITIES API ============
 export const leadActivitiesApi = {
   async getActivityById(id) {
-    return apiRequest(`/read/lead_activities/${id}?Instance=54182_scraft_crm_database`);
+    return apiRequest(`/read/lead_activities/${id}?Instance=${NOCODE_INSTANCE}`);
   },
 
   async getActivities(leadId) {
@@ -445,27 +447,27 @@ export const leadActivitiesApi = {
     if (leadId) queryParams.append('lead_id', leadId.toString());
 
     const queryString = queryParams.toString();
-    const endpoint = `/read/lead_activities?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/lead_activities?Instance=${NOCODE_INSTANCE}${queryString ? `&${queryString}` : ''}`;
 
     return apiRequest(endpoint);
   },
 
   async createActivity(activity) {
-    return apiRequest(`/create/lead_activities?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/lead_activities?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: activity,
     });
   },
 
   async updateActivity(id, activity) {
-    return apiRequest(`/update/lead_activities/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/lead_activities/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: activity,
     });
   },
 
   async deleteActivity(id) {
-    return apiRequest(`/delete/lead_activities/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/lead_activities/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -474,26 +476,26 @@ export const leadActivitiesApi = {
 // ============ CUSTOM FIELDS API ============
 export const customFieldsApi = {
   async getCustomFields(workspaceId) {
-    const endpoint = `/read/lead_custom_fields?Instance=54182_scraft_crm_database&workspace_id=${workspaceId}`;
+    const endpoint = `/read/lead_custom_fields?Instance=${NOCODE_INSTANCE}&workspace_id=${workspaceId}`;
     return apiRequest(endpoint);
   },
 
   async createCustomField(field) {
-    return apiRequest(`/create/lead_custom_fields?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/lead_custom_fields?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: field,
     });
   },
 
   async updateCustomField(id, field) {
-    return apiRequest(`/update/lead_custom_fields/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/lead_custom_fields/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: field,
     });
   },
 
   async deleteCustomField(id) {
-    return apiRequest(`/delete/lead_custom_fields/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/lead_custom_fields/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -502,30 +504,30 @@ export const customFieldsApi = {
 // ============ CUSTOM FIELD VALUES API ============
 export const customFieldValuesApi = {
   async getCustomFieldValueById(id) {
-    return apiRequest(`/read/lead_custom_field_values/${id}?Instance=54182_scraft_crm_database`);
+    return apiRequest(`/read/lead_custom_field_values/${id}?Instance=${NOCODE_INSTANCE}`);
   },
 
   async getCustomFieldValues(leadId) {
-    const endpoint = `/read/lead_custom_field_values?Instance=54182_scraft_crm_database&lead_id=${leadId}`;
+    const endpoint = `/read/lead_custom_field_values?Instance=${NOCODE_INSTANCE}&lead_id=${leadId}`;
     return apiRequest(endpoint);
   },
 
   async createCustomFieldValue(value) {
-    return apiRequest(`/create/lead_custom_field_values?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/lead_custom_field_values?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: value,
     });
   },
 
   async updateCustomFieldValue(id, value) {
-    return apiRequest(`/update/lead_custom_field_values/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/lead_custom_field_values/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: value,
     });
   },
 
   async deleteCustomFieldValue(id) {
-    return apiRequest(`/delete/lead_custom_field_values/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/lead_custom_field_values/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -564,7 +566,7 @@ export const webhookLogsApi = {
     if (params?.by) queryParams.append('by', params.by);
 
     const queryString = queryParams.toString();
-    const endpoint = `/read/lead_webhook_logs?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/lead_webhook_logs?Instance=${NOCODE_INSTANCE}${queryString ? `&${queryString}` : ''}`;
     const bypassCache =
       params?.bypassCache === true || params?.cache === 'no-store' || params?.cache === 'no-cache';
 
@@ -572,21 +574,21 @@ export const webhookLogsApi = {
   },
 
   async createWebhookLog(log) {
-    return apiRequest(`/create/lead_webhook_logs?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/lead_webhook_logs?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: sanitizeWebhookLogBody(log),
     });
   },
 
   async updateWebhookLog(id, log) {
-    return apiRequest(`/update/lead_webhook_logs/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/lead_webhook_logs/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: sanitizeWebhookLogBody(log),
     });
   },
 
   async deleteWebhookLog(id) {
-    return apiRequest(`/delete/lead_webhook_logs/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/lead_webhook_logs/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -607,7 +609,7 @@ export const notificationsApi = {
     if (params?.order) queryParams.append('order', params.order);
 
     const queryString = queryParams.toString();
-    const endpoint = `/read/notifications?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/notifications?Instance=${NOCODE_INSTANCE}${queryString ? `&${queryString}` : ''}`;
     const bypassCache =
       params?.bypassCache === true || params?.cache === 'no-store' || params?.cache === 'no-cache';
 
@@ -615,27 +617,27 @@ export const notificationsApi = {
   },
 
   async getNotificationById(id) {
-    return apiRequest(`/read/notifications/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/read/notifications/${id}?Instance=${NOCODE_INSTANCE}`, {
       cache: 'no-store',
     });
   },
 
   async createNotification(notification) {
-    return apiRequest(`/create/notifications?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/notifications?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: notification,
     });
   },
 
   async updateNotification(id, notification) {
-    return apiRequest(`/update/notifications/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/notifications/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: notification,
     });
   },
 
   async deleteNotification(id) {
-    return apiRequest(`/delete/notifications/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/notifications/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -644,22 +646,22 @@ export const notificationsApi = {
 // ============ USERS API ============
 export const usersApi = {
   async getUsers() {
-    return apiRequest(`/read/users?Instance=54182_scraft_crm_database`);
+    return apiRequest(`/read/users?Instance=${NOCODE_INSTANCE}`);
   },
 
   async getUserById(id) {
-    return apiRequest(`/read/users/${id}?Instance=54182_scraft_crm_database`);
+    return apiRequest(`/read/users/${id}?Instance=${NOCODE_INSTANCE}`);
   },
 
   async createUser(user) {
-    return apiRequest(`/create/users?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/users?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: user,
     });
   },
 
   async updateUser(id, user) {
-    return apiRequest(`/update/users/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/users/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: user,
     });
@@ -679,30 +681,30 @@ export const workspacesApi = {
     if (params?.limit) queryParams.append('limit', params.limit.toString());
 
     const queryString = queryParams.toString();
-    const endpoint = `/read/workspaces?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/workspaces?Instance=${NOCODE_INSTANCE}${queryString ? `&${queryString}` : ''}`;
     return apiRequest(endpoint);
   },
 
   async getWorkspaceById(id, bypassCache = false) {
-    return apiRequest(`/read/workspaces/${id}?Instance=54182_scraft_crm_database`, bypassCache ? { cache: 'no-store' } : {});
+    return apiRequest(`/read/workspaces/${id}?Instance=${NOCODE_INSTANCE}`, bypassCache ? { cache: 'no-store' } : {});
   },
 
   async createWorkspace(workspace) {
-    return apiRequest(`/create/workspaces?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/workspaces?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: workspace,
     });
   },
 
   async updateWorkspace(id, workspace) {
-    return apiRequest(`/update/workspaces/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/workspaces/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: workspace,
     });
   },
 
   async deleteWorkspace(id) {
-    return apiRequest(`/delete/workspaces/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/workspaces/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -731,30 +733,30 @@ export const workspaceMembersApi = {
     }
 
     const queryString = queryParams.toString();
-    const endpoint = `/read/workspace_members?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/workspace_members?Instance=${NOCODE_INSTANCE}${queryString ? `&${queryString}` : ''}`;
     return apiRequest(endpoint, workspaceIdOrParams?.bypassCache ? { cache: 'no-store' } : {});
   },
 
   async getWorkspaceMemberById(memberId) {
-    return apiRequest(`/read/workspace_members/${memberId}?Instance=54182_scraft_crm_database`);
+    return apiRequest(`/read/workspace_members/${memberId}?Instance=${NOCODE_INSTANCE}`);
   },
 
   async addWorkspaceMember(member) {
-    return apiRequest(`/create/workspace_members?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/workspace_members?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: member,
     });
   },
 
   async updateWorkspaceMember(memberId, member) {
-    return apiRequest(`/update/workspace_members/${memberId}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/workspace_members/${memberId}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: member,
     });
   },
 
   async deleteWorkspaceMember(memberId) {
-    return apiRequest(`/delete/workspace_members/${memberId}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/workspace_members/${memberId}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -768,7 +770,7 @@ export const sourcesApi = {
   async getSources(workspaceId) {
     // Get all webhook logs with status='source_registry' for this workspace
     const response = await apiRequest(
-      `/read/lead_webhook_logs?Instance=54182_scraft_crm_database&workspace_id=${workspaceId}&status=source_registry`
+      `/read/lead_webhook_logs?Instance=${NOCODE_INSTANCE}&workspace_id=${workspaceId}&status=source_registry`
     );
     return response;
   },
@@ -776,7 +778,7 @@ export const sourcesApi = {
   async getSourceById(workspaceId, sourceId) {
     // Get webhook logs filtered by workspace, status=source_registry, and event_id
     const response = await apiRequest(
-      `/read/lead_webhook_logs?Instance=54182_scraft_crm_database&workspace_id=${workspaceId}&event_id=${sourceId}`
+      `/read/lead_webhook_logs?Instance=${NOCODE_INSTANCE}&workspace_id=${workspaceId}&status=source_registry&event_id=${sourceId}`
     );
     if (response.status === 'success' && response.data && response.data.length > 0) {
       return { status: 'success', data: response.data[0] };
@@ -788,7 +790,7 @@ export const sourcesApi = {
     // Generate a unique source ID
     const sourceId = `src_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
     // Create a new webhook log entry with status='source_registry'
-    return apiRequest(`/create/lead_webhook_logs?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/lead_webhook_logs?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: {
         workspace_id: Number(workspaceId),
@@ -803,7 +805,7 @@ export const sourcesApi = {
 
   async updateSource(id, source) {
     // Update the webhook log entry
-    return apiRequest(`/update/lead_webhook_logs/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/lead_webhook_logs/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: {
         workspace_id: source.workspace_id,
@@ -823,7 +825,7 @@ export const sourcesApi = {
       throw new Error('Source not found');
     }
     // Delete the webhook log entry by ID
-    return apiRequest(`/delete/lead_webhook_logs/${findResponse.data.id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/lead_webhook_logs/${findResponse.data.id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -838,30 +840,30 @@ export const dealsApi = {
     if (params?.page) queryParams.append('page', params.page.toString());
 
     const queryString = queryParams.toString();
-    const endpoint = `/read/lead_webhook_logs?Instance=54182_scraft_crm_database&status=deal${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/lead_webhook_logs?Instance=${NOCODE_INSTANCE}&status=deal${queryString ? `&${queryString}` : ''}`;
     return apiRequest(endpoint, { cache: 'no-store' });
   },
 
   async getDealById(id) {
-    return apiRequest(`/read/lead_webhook_logs/${id}?Instance=54182_scraft_crm_database`, { cache: 'no-store' });
+    return apiRequest(`/read/lead_webhook_logs/${id}?Instance=${NOCODE_INSTANCE}`, { cache: 'no-store' });
   },
 
   async createDeal(deal) {
-    return apiRequest(`/create/lead_webhook_logs?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/lead_webhook_logs?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: deal,
     });
   },
 
   async updateDeal(id, deal) {
-    return apiRequest(`/update/lead_webhook_logs/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/lead_webhook_logs/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: deal,
     });
   },
 
   async deleteDeal(id) {
-    return apiRequest(`/delete/lead_webhook_logs/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/lead_webhook_logs/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -875,26 +877,26 @@ export const dealPipelinesApi = {
     if (params?.page) queryParams.append('page', params.page.toString());
 
     const queryString = queryParams.toString();
-    const endpoint = `/read/lead_webhook_logs?Instance=54182_scraft_crm_database&status=deal_pipeline${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/lead_webhook_logs?Instance=${NOCODE_INSTANCE}&status=deal_pipeline${queryString ? `&${queryString}` : ''}`;
     return apiRequest(endpoint);
   },
 
   async createPipeline(pipeline) {
-    return apiRequest(`/create/lead_webhook_logs?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/lead_webhook_logs?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: pipeline,
     });
   },
 
   async updatePipeline(id, pipeline) {
-    return apiRequest(`/update/lead_webhook_logs/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/lead_webhook_logs/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: pipeline,
     });
   },
 
   async deletePipeline(id) {
-    return apiRequest(`/delete/lead_webhook_logs/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/lead_webhook_logs/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -902,7 +904,7 @@ export const dealPipelinesApi = {
 
 export const dealStageHistoryApi = {
   async createStageHistory(entry) {
-    return apiRequest(`/create/lead_webhook_logs?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/lead_webhook_logs?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: entry,
     });
@@ -917,20 +919,20 @@ export const dealAssociationsApi = {
     if (params?.target_deal_id) queryParams.append('target_deal_id', params.target_deal_id.toString());
     if (params?.limit) queryParams.append('limit', params.limit.toString());
     const queryString = queryParams.toString();
-    const endpoint = `/read/deal_associations?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/deal_associations?Instance=${NOCODE_INSTANCE}${queryString ? `&${queryString}` : ''}`;
     return apiRequest(endpoint, { cache: 'no-store' });
   },
   async getAssociationById(id) {
-    return apiRequest(`/read/deal_associations/${id}?Instance=54182_scraft_crm_database`, { cache: 'no-store' });
+    return apiRequest(`/read/deal_associations/${id}?Instance=${NOCODE_INSTANCE}`, { cache: 'no-store' });
   },
   async createAssociation(association) {
-    return apiRequest(`/create/deal_associations?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/deal_associations?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: association,
     });
   },
   async deleteAssociation(id) {
-    return apiRequest(`/delete/deal_associations/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/deal_associations/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -944,26 +946,26 @@ export const workspaceInvitationsApi = {
     if (params?.token) queryParams.append('token', params.token);
     if (params?.email) queryParams.append('email', params.email);
     const queryString = queryParams.toString();
-    const endpoint = `/read/workspace_invitations?Instance=54182_scraft_crm_database${queryString ? `&${queryString}` : ''}`;
+    const endpoint = `/read/workspace_invitations?Instance=${NOCODE_INSTANCE}${queryString ? `&${queryString}` : ''}`;
     return apiRequest(endpoint, { cache: 'no-store' });
   },
   async getInvitationById(id) {
-    return apiRequest(`/read/workspace_invitations/${id}?Instance=54182_scraft_crm_database`);
+    return apiRequest(`/read/workspace_invitations/${id}?Instance=${NOCODE_INSTANCE}`);
   },
   async createInvitation(invitation) {
-    return apiRequest(`/create/workspace_invitations?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/create/workspace_invitations?Instance=${NOCODE_INSTANCE}`, {
       method: 'POST',
       body: invitation,
     });
   },
   async updateInvitation(id, updates) {
-    return apiRequest(`/update/workspace_invitations/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/update/workspace_invitations/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'PUT',
       body: updates,
     });
   },
   async deleteInvitation(id) {
-    return apiRequest(`/delete/workspace_invitations/${id}?Instance=54182_scraft_crm_database`, {
+    return apiRequest(`/delete/workspace_invitations/${id}?Instance=${NOCODE_INSTANCE}`, {
       method: 'DELETE',
     });
   },
@@ -972,7 +974,7 @@ export const workspaceInvitationsApi = {
 // ============ AUTOMATIONS (dedicated tables) ============
 function tableApi(table) {
   const base = (path) => `/${path}/${table}`;
-  const instance = 'Instance=54182_scraft_crm_database';
+  const instance = 'Instance=${NOCODE_INSTANCE}';
   return {
     async list(filters = {}, options = {}) {
       const query = new URLSearchParams();

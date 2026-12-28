@@ -2,7 +2,8 @@ import crypto from 'crypto';
 import { botRunsApi, botsApi } from '../api.js';
 import { formatMySqlDateTimeUtc } from '../../lib/validation.js';
 import { SkipRun } from '../automations/actions.js';
-import { loadDeal, loadLead } from '../automations/dealOps.js';
+import { loadDeal, loadLead, type DealSnapshot } from '../automations/dealOps.js';
+import { conditionsMet } from '../automations/runner.js';
 import {
   BLOCK_TYPES,
   BOT_ENTITY_TYPES,
@@ -40,7 +41,8 @@ function parseCursor(value: unknown): BotCursor {
   const block = (BLOCK_TYPES as readonly string[]).includes(String(obj.block)) ? (obj.block as BlockType) : 'question';
   const step = Math.max(0, Number(obj.step) || 0);
   const vars = obj.vars && typeof obj.vars === 'object' && !Array.isArray(obj.vars) ? (obj.vars as Record<string, unknown>) : {};
-  return { block, step, vars };
+  const handlerIndex = Math.max(0, Number(obj.handlerIndex) || 0);
+  return { block, step, vars, handlerIndex };
 }
 
 function nextBlock(block: BlockType): BlockType | null {
@@ -48,8 +50,18 @@ function nextBlock(block: BlockType): BlockType | null {
   return next ?? null;
 }
 
-async function runList(ctx: BotContext, list: Handler[], logs: string[], depth: number): Promise<HandlerResult> {
-  for (const entry of list) {
+async function runList(
+  ctx: BotContext,
+  list: Handler[],
+  logs: string[],
+  depth: number,
+  startIndex = 0,
+  progress?: { current: BotCursor }
+): Promise<HandlerResult> {
+  for (let i = startIndex; i < list.length; i++) {
+    if (progress && depth === 0) progress.current.handlerIndex = i;
+    const entry = list[i];
+    if (!entry) continue;
     const fn = handlers[entry.handler];
     if (!fn) {
       logs.push(`unknown handler ${entry.handler}`);
@@ -58,7 +70,7 @@ async function runList(ctx: BotContext, list: Handler[], logs: string[], depth: 
     const result = await fn(ctx, entry.params || {});
     if (result.log) logs.push(result.log);
     if (result.nested && result.nested.length && depth < MAX_BOT_DEPTH) {
-      const inner = await runList(ctx, result.nested, logs, depth + 1);
+      const inner = await runList(ctx, result.nested, logs, depth + 1, 0);
       if (inner.goto || inner.stop || inner.wait) return inner;
     }
     if (result.goto || result.stop || result.wait) return result;
@@ -73,14 +85,21 @@ interface WalkOutcome {
   launchBotId?: number;
 }
 
-async function interpret(ctx: BotContext, script: Step[], start: BotCursor): Promise<WalkOutcome> {
+async function interpret(
+  ctx: BotContext,
+  script: Step[],
+  start: BotCursor,
+  progress?: { current: BotCursor }
+): Promise<WalkOutcome> {
   const logs: string[] = [];
-  let cursor: BotCursor = { block: start.block, step: start.step, vars: ctx.vars };
+  let cursor: BotCursor = { block: start.block, step: start.step, vars: ctx.vars, handlerIndex: start.handlerIndex || 0 };
   for (let i = 0; i < MAX_STEP_ITERATIONS; i++) {
     const step = script[cursor.step];
     if (!step) return { status: BOT_RUN_STATUS.DONE, cursor, logs };
     const list = (step[cursor.block] || []) as Handler[];
-    const result = await runList(ctx, list, logs, 0);
+    const startIndex = Math.min(cursor.handlerIndex || 0, list.length);
+    if (progress) progress.current = { ...cursor, vars: ctx.vars };
+    const result = await runList(ctx, list, logs, 0, startIndex, progress);
     if (result.wait) {
       const resume = nextBlock(cursor.block) ?? 'finish';
       return { status: BOT_RUN_STATUS.WAITING, cursor: { block: resume, step: cursor.step, vars: ctx.vars }, logs };
@@ -115,12 +134,20 @@ async function finish(
   });
 }
 
+const CLAIM_VERIFY_DELAY_MS = 400;
+
 async function claim(run: any): Promise<any | null> {
   const claimId = `${workerId}-${crypto.randomUUID()}`;
   await botRunsApi.update(Number(run.id), { status: BOT_RUN_STATUS.RUNNING, claim_id: claimId, updated_at: nowSql() });
   const check: any = await botRunsApi.get(Number(run.id));
   const fresh = Array.isArray(check?.data) ? check.data[0] : check?.data;
-  return fresh?.claim_id === claimId ? { ...fresh, claim_id: claimId } : null;
+  if (fresh?.claim_id !== claimId) return null;
+  // Verify once more after a jittered delay to close the check-then-act window
+  // (the store has no compare-and-swap primitive).
+  await new Promise((resolve) => setTimeout(resolve, CLAIM_VERIFY_DELAY_MS + Math.random() * 300));
+  const confirm: any = await botRunsApi.get(Number(run.id));
+  const confirmed = Array.isArray(confirm?.data) ? confirm.data[0] : confirm?.data;
+  return confirmed?.claim_id === claimId ? { ...confirmed, claim_id: claimId } : null;
 }
 
 async function execute(run: any) {
@@ -132,18 +159,33 @@ async function execute(run: any) {
   if (!bot.active) return finish(run, BOT_RUN_STATUS.STOPPED, { result: 'Bot is turned off' });
 
   const entityId = Number(run.entity_id) || 0;
-  const loaded = entityId > 0 ? await loadDeal(entityId).catch(() => null) : null;
-  if (entityId > 0 && !loaded) return finish(run, BOT_RUN_STATUS.STOPPED, { result: 'Deal no longer exists' });
-  const deal = loaded?.deal || null;
-  const lead = await loadLead(Number(deal?.leadId) || 0);
+  const entityType = (BOT_ENTITY_TYPES as readonly string[]).includes(String(run.entity_type || ''))
+    ? (String(run.entity_type) as typeof BOT_ENTITY_TYPES[number])
+    : BOT_ENTITY_TYPES[0];
+  let deal: DealSnapshot | null = null;
+  let lead: any | null = null;
+  let state: { deal: DealSnapshot; log: any } | null = null;
+  if (entityType === 'lead') {
+    lead = entityId > 0 ? await loadLead(entityId).catch(() => null) : null;
+    if (entityId > 0 && !lead) return finish(run, BOT_RUN_STATUS.STOPPED, { result: 'Lead no longer exists' });
+  } else {
+    const loaded = entityId > 0 ? await loadDeal(entityId).catch(() => null) : null;
+    if (entityId > 0 && !loaded) return finish(run, BOT_RUN_STATUS.STOPPED, { result: 'Deal no longer exists' });
+    deal = loaded?.deal || null;
+    lead = await loadLead(Number(deal?.leadId) || 0);
+    state = loaded ? { deal: loaded.deal, log: loaded.log } : null;
+  }
+
+  const unmet = conditionsMet(bot.conditions, deal, lead);
+  if (unmet) return finish(run, BOT_RUN_STATUS.STOPPED, { result: unmet });
 
   const cursor = parseCursor(run.cursor);
   const depth = Number((cursor.vars as Record<string, unknown>)[DEPTH_VAR]) || 0;
-  const state = loaded ? { deal: loaded.deal, log: loaded.log } : null;
   const ctx: BotContext = { bot, deal, lead, depth, vars: cursor.vars, state };
+  const progress = { current: cursor };
 
   try {
-    const outcome = await interpret(ctx, bot.script, cursor);
+    const outcome = await interpret(ctx, bot.script, cursor, progress);
     if (outcome.launchBotId && depth < MAX_BOT_DEPTH) {
       await createBotRun({
         workspaceId: bot.workspace_id,
@@ -164,6 +206,7 @@ async function execute(run: any) {
       error: message,
       attempts,
       run_at: formatMySqlDateTimeUtc(new Date(Date.now() + backoff)),
+      cursor: progress.current,
     });
   }
 }
@@ -172,7 +215,14 @@ async function requeueStale() {
   const stale = rowsOf(await botRunsApi.list({ status: BOT_RUN_STATUS.RUNNING, limit: BOT_RUN_LIST_LIMIT }, { fresh: true })).filter(
     (run) => Date.now() - parseSqlDate(run.updated_at) > BOT_STALE_RUN_MS
   );
-  await Promise.all(stale.map((run) => finish(run, BOT_RUN_STATUS.PENDING, { error: 'Requeued after a stalled run' })));
+  await Promise.all(
+    stale.map((run) => {
+      const attempts = Number(run.attempts || 0) + 1;
+      return attempts >= BOT_RUN_MAX_ATTEMPTS
+        ? finish(run, BOT_RUN_STATUS.FAILED, { error: 'Run stalled too many times', attempts })
+        : finish(run, BOT_RUN_STATUS.PENDING, { error: 'Requeued after a stalled run', attempts });
+    })
+  );
 }
 
 /** Runs due bot steps. Safe to call often; overlapping calls coalesce. */
