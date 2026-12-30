@@ -236,6 +236,36 @@ app.use((req, res, next) => {
 });
 app.use(express.urlencoded({ extended: true, limit: '1mb' }));
 
+// Return JSON (never Express HTML or stack traces) for malformed JSON / oversized bodies.
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction): void => {
+  if (!err) {
+    next();
+    return;
+  }
+  const isWebhook = req.path.startsWith('/api/webhook');
+  const httpStatus = err.status ?? err.statusCode;
+  const isJsonSyntaxError =
+    err.type === 'entity.parse.failed' ||
+    (err instanceof SyntaxError && httpStatus === 400 && 'body' in err);
+  if (isJsonSyntaxError) {
+    res.status(400).json({
+      status: isWebhook ? 'failed' : 'error',
+      error: 'Invalid JSON payload',
+    });
+    return;
+  }
+  const isPayloadTooLarge =
+    err.type === 'entity.too.large' || httpStatus === 413;
+  if (isPayloadTooLarge) {
+    res.status(413).json({
+      status: isWebhook ? 'failed' : 'error',
+      error: 'Request payload too large',
+    });
+    return;
+  }
+  next(err);
+});
+
 // Serve static files from dist directory (production build)
 // Only if dist directory exists (for standalone deployments)
 const distCandidates: string[] = [path.join(__dirname, 'dist'), path.join(__dirname, '..', 'dist')];
@@ -253,24 +283,16 @@ if (fs.existsSync(distPath)) {
 // response cache when available, so repeated polls within that window
 // do not generate additional NoCodeBackend traffic.
 app.get('/api/health', async (_req: express.Request, res: express.Response): Promise<void> => {
-  const start = Date.now();
   try {
     const probe = await leadsApi.getLeads({ limit: 1 }) as ApiResponse<Lead[]>;
-    const latencyMs = Date.now() - start;
     res.json({
       status: 'ok',
       database: probe.status === 'success' ? 'connected' : 'degraded',
-      latency_ms: latencyMs,
-      timestamp: new Date().toISOString(),
     });
-  } catch (error: unknown) {
-    const latencyMs = Date.now() - start;
+  } catch {
     res.status(503).json({
       status: 'error',
       database: 'disconnected',
-      error: (error as Error).message || 'Health check failed',
-      latency_ms: latencyMs,
-      timestamp: new Date().toISOString(),
     });
   }
 });
@@ -343,6 +365,31 @@ if (
 ) {
   app.use('/api/debug', debugRoutes);
 }
+
+// Catch-all JSON error handler for API routes so stack traces are never exposed.
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction): void => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  if (req.path.startsWith('/api/')) {
+    const statusCode =
+      typeof err?.status === 'number' && err.status >= 400 && err.status < 600
+        ? err.status
+        : typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+          ? err.statusCode
+          : 500;
+    if (statusCode >= 500) {
+      console.error('[Server] Unhandled API error:', err?.message || err);
+    }
+    res.status(statusCode).json({
+      status: req.path.startsWith('/api/webhook') ? 'failed' : 'error',
+      error: statusCode >= 500 ? 'Internal server error' : 'Invalid request',
+    });
+    return;
+  }
+  next(err);
+});
 
 // SPA fallback: serve index.html for all non-API routes
 // This must be after all API routes

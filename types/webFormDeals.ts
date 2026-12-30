@@ -26,4 +26,5 @@ export interface WebFormDealOutcome {
   status: 'created' | 'skipped';
   dealId?: number;
   reason?: string;
+  statusCode?: number;
 }

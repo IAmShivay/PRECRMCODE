@@ -439,7 +439,7 @@ export const crmToolDefinitions: McpToolDefinition[] = [
       if (!hasPipelineAccess(access, pipelineSlug)) {
         throw new Error('Access denied to this pipeline');
       }
-      const { stages } = await getDealStageConfigurationForPipeline(context.workspace_id, pipelineSlug);
+      const { stages, required_documents } = await getDealStageConfigurationForPipeline(context.workspace_id, pipelineSlug);
       const result = await createDealRecord({
         workspaceId: context.workspace_id,
         name,
@@ -452,6 +452,7 @@ export const crmToolDefinitions: McpToolDefinition[] = [
         leadId: sanitizePositiveInt(params.lead_id) || undefined,
         pipelineSlug,
         stages,
+        requiredDocuments: required_documents,
         activityUserId: context.user_id,
       });
       return { success: true, id: result.id, deal: result.deal };

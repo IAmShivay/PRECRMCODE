@@ -2,6 +2,7 @@ import React, { useState, useEffect, forwardRef, useImperativeHandle, useRef, us
 import { createPortal } from 'react-dom';
 import { useNavigate } from 'react-router-dom';
 import { getAuthToken } from '../lib/storage';
+import { formatMultiSelectValue } from '../lib/customFields';
 import { useToast } from '../contexts/ToastContext';
 import { useAuth } from '../contexts/AuthContext';
 import {
@@ -1313,17 +1314,34 @@ export default forwardRef<LeadsTableRef, LeadsTableProps>(function LeadsTable({ 
         }
 
         if (response.ok && data.status === 'success' && data.data && typeof data.data === 'object') {
+          const fieldTypeById = new Map<number, string>(
+            customFields.map((f) => [Number(f.id), String(f.field_type || '').toLowerCase()])
+          );
           for (const leadId of missingLeadIds) {
             const values: LeadCustomFieldValue[] = Array.isArray(data.data[String(leadId)])
               ? data.data[String(leadId)]
               : [];
-            const byFieldId: Record<number, string> = {};
+            const grouped = new Map<number, LeadCustomFieldValue[]>();
             for (const v of values) {
               const fid = Number(v.field_id);
               if (!Number.isFinite(fid)) continue;
-              const val = String(v.value ?? '').trim();
-              if (!val) continue;
-              byFieldId[fid] = byFieldId[fid] ? `${byFieldId[fid]}, ${val}` : val;
+              const list = grouped.get(fid);
+              if (list) {
+                list.push(v);
+              } else {
+                grouped.set(fid, [v]);
+              }
+            }
+            const byFieldId: Record<number, string> = {};
+            for (const [fid, rowsForField] of grouped.entries()) {
+              const sorted = [...rowsForField].sort((a, b) => Number(a.id) - Number(b.id));
+              if (fieldTypeById.get(fid) === 'multiselect') {
+                const formatted = formatMultiSelectValue(sorted);
+                if (formatted) byFieldId[fid] = formatted;
+              } else {
+                const val = String(sorted[0]?.value ?? '').trim();
+                if (val) byFieldId[fid] = val;
+              }
             }
             batchUpdates[leadId] = byFieldId;
           }
@@ -1342,7 +1360,7 @@ export default forwardRef<LeadsTableRef, LeadsTableProps>(function LeadsTable({ 
     return () => {
       cancelled = true;
     };
-  }, [customFieldValuesByLeadId, sortedLeads, visibleCustomFieldIds, workspaceId]);
+  }, [customFieldValuesByLeadId, customFields, sortedLeads, visibleCustomFieldIds, workspaceId]);
 
   const updateColumnWidth = useCallback((columnId: ColumnId, nextWidth: number) => {
     setColumnPrefs((prev) => prev.map((c) => (c.id === columnId ? { ...c, width: nextWidth } : c)));

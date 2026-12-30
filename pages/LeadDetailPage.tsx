@@ -31,7 +31,12 @@ import { useAuth } from '../contexts/AuthContext';
 import { useWorkspaceAccess } from '../lib/useWorkspaceAccess';
 import { useToast } from '../contexts/ToastContext';
 import { getAuthToken } from '../lib/storage';
-import { getCustomFieldOptions } from '../lib/customFields';
+import {
+  formatMultiSelectValue,
+  getCustomFieldOptions,
+  parseMultiSelectValue,
+  serializeMultiSelectValue,
+} from '../lib/customFields';
 import { formatMySqlDateTimeUtc, validatePhone } from '../lib/validation';
 import { verifyEmail, updateLeadCustomFieldValue, createLeadCustomFieldValue, deleteLeadCustomFieldValue } from '../lib/api-client';
 
@@ -465,7 +470,9 @@ function LeadDetailPage() {
     const valuesForField = customFieldValues.filter(v => v.field_id === field.id);
     if (valuesForField.length === 0) return '';
     if (field.field_type === 'multiselect') {
-      return valuesForField.map(v => v.value).filter(Boolean).join(', ');
+      return serializeMultiSelectValue(
+        valuesForField.flatMap((v) => parseMultiSelectValue(v.value))
+      );
     }
     const raw = valuesForField[0]?.value ?? '';
     if (field.field_type === 'checkbox') {
@@ -476,6 +483,12 @@ function LeadDetailPage() {
 
   const startEditingField = (field: LeadCustomField) => {
     setEditingFieldId(field.id);
+    const hasOptions = getCustomFieldOptions(field.options).length > 0;
+    if (field.field_type === 'multiselect' && !hasOptions) {
+      const valuesForField = customFieldValues.filter(v => v.field_id === field.id);
+      setEditingValue(formatMultiSelectValue(valuesForField));
+      return;
+    }
     setEditingValue(getCurrentValueForField(field));
   };
 
@@ -489,17 +502,20 @@ function LeadDetailPage() {
     setSavingFieldId(field.id);
     try {
       const valuesForField = customFieldValues.filter(v => v.field_id === field.id);
+      const extraRows = valuesForField.slice(1);
 
       if (field.field_type === 'multiselect') {
-        const selectedOptions = value ? value.split(',').map(s => s.trim()).filter(Boolean) : [];
-        const canonicalValue = selectedOptions.join(', ');
+        const selectedOptions = parseMultiSelectValue(value);
+        const canonicalValue = serializeMultiSelectValue(selectedOptions);
         if (selectedOptions.length === 0) {
           for (const v of valuesForField) {
-            await deleteLeadCustomFieldValue(v.id);
+            if (v?.id) {
+              await deleteLeadCustomFieldValue(v.id);
+            }
           }
         } else if (valuesForField.length > 0 && valuesForField[0]?.id) {
           await updateLeadCustomFieldValue(valuesForField[0].id, { value: canonicalValue });
-          for (const extra of valuesForField.slice(1)) {
+          for (const extra of extraRows) {
             if (extra?.id) {
               await deleteLeadCustomFieldValue(extra.id);
             }
@@ -515,6 +531,11 @@ function LeadDetailPage() {
         const valueToSave = field.field_type === 'checkbox' ? (value === '1' || value === 'true' ? '1' : '0') : value;
         if (valuesForField.length > 0 && valuesForField[0]?.id) {
           await updateLeadCustomFieldValue(valuesForField[0].id, { value: valueToSave });
+          for (const extra of extraRows) {
+            if (extra?.id) {
+              await deleteLeadCustomFieldValue(extra.id);
+            }
+          }
         } else {
           await createLeadCustomFieldValue({
             lead_id: lead.id,
@@ -1290,7 +1311,7 @@ function LeadDetailPage() {
                         let displayValue = '-';
                         if (valuesForField.length > 0 && valuesForField[0]?.value !== null && valuesForField[0]?.value !== undefined && valuesForField[0]?.value !== '') {
                           if (field.field_type === 'multiselect') {
-                            displayValue = valuesForField.map(v => v.value).filter(Boolean).join(', ');
+                            displayValue = formatMultiSelectValue(valuesForField) || '-';
                           } else if (field.field_type === 'checkbox') {
                             displayValue = (valuesForField[0]?.value === '1' || valuesForField[0]?.value === 'true') ? 'Yes' : 'No';
                           } else {
@@ -1371,18 +1392,18 @@ function LeadDetailPage() {
                                 {field.field_type === 'multiselect' && (
                                   <div className="space-y-1.5">
                                     {options.length > 0 ? options.map(opt => {
-                                      const selected = editingValue.split(',').map(s => s.trim()).includes(opt);
+                                      const selected = parseMultiSelectValue(editingValue).includes(opt);
                                       return (
                                         <label key={opt} className="flex items-center gap-2 cursor-pointer">
                                           <input
                                             type="checkbox"
                                             checked={selected}
                                             onChange={() => {
-                                              const parts = editingValue.split(',').map(s => s.trim()).filter(Boolean);
+                                              const parts = parseMultiSelectValue(editingValue);
                                               if (selected) {
-                                                setEditingValue(parts.filter(p => p !== opt).join(', '));
+                                                setEditingValue(serializeMultiSelectValue(parts.filter(p => p !== opt)));
                                               } else {
-                                                setEditingValue([...parts, opt].join(', '));
+                                                setEditingValue(serializeMultiSelectValue([...parts, opt]));
                                               }
                                             }}
                                             className="h-4 w-4 text-gray-900 focus:ring-gray-900 border-gray-300 rounded"

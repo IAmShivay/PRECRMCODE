@@ -4,6 +4,7 @@ import { authMiddleware } from '../middleware/auth.js';
 import { getWorkspaceAccess } from '../services/workspacePermissions.js';
 import { ApiResponse, LeadStatus, LeadStatusCreateData, AuthenticatedRequest, AuthErrorResponse, Lead } from '../types/index.js';
 import { validate, createLeadStatusSchema, updateLeadStatusSchema } from '../utils/validation.js';
+import { isNcbWriteSuccess } from '../utils/ncbResponse.js';
 
 const router: Router = Router();
 
@@ -112,7 +113,7 @@ const reassignLeadsForDeletedStatus = async (
         return accumulator;
       }
 
-      if (result.value.status !== 'success') {
+      if (!isNcbWriteSuccess(result.value, 'update')) {
         const failedLeadId = batch[index]?.id;
         if (failedLeadId) {
           accumulator.push(failedLeadId);

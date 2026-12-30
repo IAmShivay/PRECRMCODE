@@ -25,7 +25,7 @@ import { dealAssociationsApi, dealsApi, dealPipelinesApi, dealStageHistoryApi, l
 import { ApiResponse, AuthenticatedRequest, AuthErrorResponse, DealCustomField, DealFieldValues, DealStageConfig } from '../types/index.js';
 import { validate, createDealSchema, updateDealSchema, createPipelineSchema, updatePipelineSchema, updateDealStagesSchema, updateDealConfigurationSchema, dealStageSlug } from '../utils/validation.js';
 import { DEAL_PRIORITIES, DEFAULT_PIPELINE_SLUG } from '../types/constants.js';
-import { createDealRecord, deleteWorkspacePipeline, findWorkspacePipelineLog, parseDealFromLog, parseJson, parsePipelineFromLog, renameWorkspacePipeline } from '../services/deals.js';
+import { createDealRecord, DealValidationError, deleteWorkspacePipeline, findWorkspacePipelineLog, parseDealFromLog, parseJson, parsePipelineFromLog, renameWorkspacePipeline } from '../services/deals.js';
 import { listAssociationsForDeal } from '../services/dealAssociations.js';
 import {
   getDealStageConfiguration,
@@ -591,11 +591,6 @@ router.post(
         res.status(400).json({ status: 'error', message: 'Invalid stage' });
         return;
       }
-      const targetStageConfig = stages.find((item) => item.slug === stage);
-      if (targetStageConfig?.counts_as_conversion && Array.isArray(requiredDealDocuments) && requiredDealDocuments.length > 0) {
-        res.status(422).json({ status: 'error', message: `Required documents missing for this stage: ${requiredDealDocuments.join(', ')}` });
-        return;
-      }
 
       const customFields: DealFieldValues = req.body.custom_fields ?? {};
       if (!validateDealFields(res, fields, customFields, stage, customFields)) return;
@@ -658,11 +653,16 @@ router.post(
         tags: Array.isArray(req.body?.tags) ? req.body.tags : undefined,
         customFields,
         stages,
+        requiredDocuments: requiredDealDocuments,
         activityUserId: userId,
       });
 
       res.json({ status: 'success', data: deal });
     } catch (error) {
+      if (error instanceof DealValidationError) {
+        res.status(error.statusCode).json({ status: 'error', message: error.message });
+        return;
+      }
       console.error('Error in POST /api/deals:', error);
       res.status(500).json({ status: 'error', message: 'Failed to create deal' });
     }

@@ -6,10 +6,12 @@
 import {
   leadsApi,
   webhookLogsApi,
-  customFieldValuesApi,
   customFieldsApi,
   leadStatusesApi,
 } from '../services/api.js';
+import { extractCustomFieldValuesFromPayload } from '../lib/customFields.js';
+import { upsertCustomFieldValuesForLead } from '../utils/customFieldValueStore.js';
+import { isNcbWriteSuccess } from '../utils/ncbResponse.js';
 import crypto from 'crypto';
 import { emitAutomationEvent } from '../services/automations/engine.js';
 import { SourceRegistry } from '../services/sourceRegistry.js';
@@ -349,6 +351,7 @@ export async function webhookMiddleware(req, res, next) {
     )
   );
 
+  let unmatchedSourcePendingRegistration = false;
   if (sourceId && /^src_/i.test(sourceId)) {
     const matches = resolvedEntries.filter(
       ({ entry }) => String(entry.event_id || '') === String(sourceId)
@@ -407,18 +410,12 @@ export async function webhookMiddleware(req, res, next) {
       sourceRegistryId = match.entry.event_id || sourceId;
       sourceWebhookSecret = parsedWebhookSecret(match.payload);
     } else {
-      try {
-        const registry = new SourceRegistry(workspaceId);
-        normalizedSource = normalizeSourceString(incomingSource);
-        sourceRegistryId = await registry.getSourceId(normalizedSource);
-      } catch (sourceError) {
-        console.error('[Source Normalization] Warning: Could not normalize source:', sourceError);
-        normalizedSource = normalizeSourceString(incomingSource);
-      }
+      // Defer SourceRegistry lookup/auto-registration until after token enforcement
+      // so unauthenticated callers cannot pollute the source registry.
+      normalizedSource = normalizeSourceString(incomingSource);
+      unmatchedSourcePendingRegistration = true;
     }
   }
-
-  debugLog(`[Source Normalization] Mapped "${incomingSource}" to "${normalizedSource}" (sourceId: ${sourceRegistryId})`);
 
   const providedToken = String(req.query?.token || req.headers?.['x-webhook-token'] || '').trim();
   if (sourceWebhookSecret) {
@@ -437,6 +434,17 @@ export async function webhookMiddleware(req, res, next) {
       });
     }
   }
+
+  if (unmatchedSourcePendingRegistration) {
+    try {
+      const registry = new SourceRegistry(workspaceId);
+      sourceRegistryId = await registry.getSourceId(normalizedSource);
+    } catch (sourceError) {
+      console.error('[Source Normalization] Warning: Could not normalize source:', sourceError);
+    }
+  }
+
+  debugLog(`[Source Normalization] Mapped "${incomingSource}" to "${normalizedSource}" (sourceId: ${sourceRegistryId})`);
 
   debugLog('📥 Webhook received:', {
     workspaceId,
@@ -546,7 +554,7 @@ export async function webhookMiddleware(req, res, next) {
     const customFields = await getActiveCustomFields(workspaceId);
 
     // 4. Extract extra fields from webhook payload
-    const extraFields = extractCustomFieldValues(req.body, customFields);
+    const extraFields = extractCustomFieldValuesFromPayload(req.body, customFields);
 
     // --- source_ref dedup (idempotency guard) ---
     // Wrapped in try-catch so that a transient NoCodeBackend failure does not
@@ -726,14 +734,7 @@ export async function webhookMiddleware(req, res, next) {
     // Log full response for debugging
     debugLog('📦 NoCodeBackend createLead response:', JSON.stringify(leadResponse, null, 2));
 
-    // NoCodeBackend sometimes returns a weird combination like:
-    // { status: "failed", error: "Record created successfully" } even though the insert worked.
-    // Treat that specific case as success.
-    const isClearlySuccess =
-      leadResponse.status === 'success' ||
-      (leadResponse.status === 'failed' &&
-        (leadResponse.message === 'Record created successfully' ||
-          leadResponse.error === 'Record created successfully'));
+    const isClearlySuccess = isNcbWriteSuccess(leadResponse, 'create');
 
     if (!isClearlySuccess) {
       throw new Error(leadResponse.message || leadResponse.error || 'Failed to create lead');
@@ -838,22 +839,21 @@ export async function webhookMiddleware(req, res, next) {
       void runLeadEmailVerification(leadId, email);
     }
 
-    // 6. Save custom field values
+    // 6. Save custom field values via shared validated/deduped helper
     let customFieldsSaved = 0;
     if (extraFields.length > 0) {
       debugLog(`💾 Saving ${extraFields.length} custom field values...`);
-
-      for (const field of extraFields) {
-        try {
-          await customFieldValuesApi.createCustomFieldValue({
-            lead_id: leadId,
-            field_id: field.field_id,
-            value: field.value,
-          });
-          customFieldsSaved++;
-        } catch (error) {
-          console.error(`❌ Failed to save custom field ${field.field_label}:`, error.message);
-        }
+      const { saved, errors } = await upsertCustomFieldValuesForLead({
+        leadId,
+        extractedValues: extraFields.map((field) => ({
+          field_id: field.field_id,
+          value: field.value,
+          field_type: field.field_type,
+        })),
+      });
+      customFieldsSaved = saved;
+      for (const cfError of errors) {
+        console.error(`❌ Failed to save custom field value: ${cfError}`);
       }
     }
 
@@ -1031,68 +1031,6 @@ async function getDefaultStatusIdForWorkspace(workspaceId) {
     console.error('Error getting default status for workspace', workspaceId, error);
     return null;
   }
-}
-
-/**
- * Extract custom field values from webhook payload
- */
-function extractCustomFieldValues(payload, customFields) {
-  const values = [];
-
-  for (const field of customFields) {
-    let value = null;
-
-    // Try different key matching strategies
-    const keysToTry = [
-      field.slug,
-      field.slug.replace(/_/g, ''),
-      field.slug.replace(/_/g, '-'),
-      field.label.toLowerCase().replace(/\s+/g, '_'),
-      field.label.toLowerCase().replace(/\s+/g, '-'),
-      toCamelCase(field.label),
-    ];
-
-    for (const key of keysToTry) {
-      if (payload[key] !== undefined && payload[key] !== null) {
-        value = payload[key];
-        break;
-      }
-    }
-
-    if (value !== undefined && value !== null) {
-      // Convert value based on field type
-      let convertedValue = value;
-      if (field.field_type === 'number') {
-        convertedValue = String(Number(value));
-      } else if (field.field_type === 'checkbox') {
-        convertedValue = String(value === true || value === 'true' || value === 1 || value === '1' ? 1 : 0);
-      } else if (field.field_type === 'multiselect' && Array.isArray(value)) {
-        convertedValue = value.join(',');
-      } else {
-        convertedValue = String(value);
-      }
-
-      values.push({
-        field_id: field.id,
-        field_slug: field.slug,
-        field_label: field.label,
-        field_type: field.field_type,
-        value: convertedValue,
-      });
-    }
-  }
-
-  return values;
-}
-
-/**
- * Convert string to camelCase
- */
-function toCamelCase(str) {
-  return str
-    .toLowerCase()
-    .replace(/[^a-zA-Z0-9]+(.)/g, (m, chr) => chr.toUpperCase())
-    .replace(/^[A-Z]/, (chr) => chr.toLowerCase());
 }
 
 function stableStringify(value) {

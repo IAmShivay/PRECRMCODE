@@ -1736,6 +1736,7 @@ export default function WorkspaceSettings() {
       {activeTab === 'email' && (
         <div className="bg-white px-6 text-sm text-gray-700">
           {/* Email Verification Credits */}
+          {isWorkspaceManager && (
           <div className="border border-gray-200 rounded-lg p-4 mb-6">
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-gray-900">Email Verification Credits</h3>
@@ -1780,6 +1781,7 @@ export default function WorkspaceSettings() {
               <p className="text-xs text-gray-500">Unable to load balance information.</p>
             )}
           </div>
+          )}
 
           <div className="border border-gray-200 rounded-lg p-4 mb-6 bg-white">
             <div className="flex items-start justify-between gap-4 mb-3">

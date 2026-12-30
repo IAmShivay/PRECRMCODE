@@ -10,6 +10,11 @@ import { adminOnlyMiddleware } from '../middleware/adminOnly.js';
 import { getWorkspaceAccess } from '../services/workspacePermissions.js';
 import { getLeadAccess, getLeadAssigneeId } from '../utils/leadAccess.js';
 import { canViewLead, canEditLead } from '../types/permissions.js';
+import { dedupeCustomFieldValueRows } from '../lib/customFields.js';
+import {
+  deleteDuplicateCustomFieldRows,
+  upsertSingleCustomFieldValue,
+} from '../utils/customFieldValueStore.js';
 import {
   ApiResponse,
   CustomField,
@@ -414,6 +419,18 @@ router.get('/workspaces/:workspaceId/custom-field-values', authMiddleware, works
       return;
     }
 
+    const fieldsById = new Map<number, CustomField>();
+    try {
+      const fieldsRes = (await customFieldsApi.getCustomFields(workspaceId)) as ApiResponse<CustomField[]>;
+      if (fieldsRes.status === 'success' && Array.isArray(fieldsRes.data)) {
+        for (const field of fieldsRes.data) {
+          fieldsById.set(Number(field.id), field);
+        }
+      }
+    } catch {
+      // Fall back to field_id-only deduplication if field metadata cannot be loaded.
+    }
+
     const result: Record<string, CustomFieldValue[]> = {};
     const concurrency = 6;
     let cursor = 0;
@@ -433,7 +450,7 @@ router.get('/workspaces/:workspaceId/custom-field-values', authMiddleware, works
           }
           const valuesRes = (await customFieldValuesApi.getCustomFieldValues(leadId)) as ApiResponse<CustomFieldValue[]>;
           if (valuesRes.status === 'success' && Array.isArray(valuesRes.data)) {
-            result[String(leadId)] = valuesRes.data;
+            result[String(leadId)] = dedupeCustomFieldValueRows(valuesRes.data, fieldsById);
           } else {
             result[String(leadId)] = [];
           }
@@ -474,6 +491,24 @@ router.get('/leads/:id/custom-field-values', authMiddleware, async (req: Authent
     }
 
     const response = await customFieldValuesApi.getCustomFieldValues(Number(id)) as ApiResponse<CustomFieldValue[]>;
+    if (response.status === 'success' && Array.isArray(response.data)) {
+      const fieldsById = new Map<number, CustomField>();
+      try {
+        const fieldsRes = (await customFieldsApi.getCustomFields(Number(access.lead.workspace_id))) as ApiResponse<CustomField[]>;
+        if (fieldsRes.status === 'success' && Array.isArray(fieldsRes.data)) {
+          for (const field of fieldsRes.data) {
+            fieldsById.set(Number(field.id), field);
+          }
+        }
+      } catch {
+        // Fall back to field_id-only deduplication if field metadata cannot be loaded.
+      }
+      res.json({
+        ...response,
+        data: dedupeCustomFieldValueRows(response.data, fieldsById),
+      });
+      return;
+    }
     res.json(response);
   } catch (error) {
     console.error('Error in GET /api/leads/:id/custom-field-values:', error);
@@ -501,8 +536,21 @@ router.post('/custom-field-values', authMiddleware, validate(createCustomFieldVa
       res.status(400).json({ status: 'error', message: 'Custom field does not belong to this workspace' });
       return;
     }
-    const response = await customFieldValuesApi.createCustomFieldValue(req.body) as ApiResponse<CustomFieldValue>;
-    res.json(response);
+    const fieldList: CustomField[] = Array.isArray(fields.data)
+      ? fields.data
+      : fields.data ? [fields.data as CustomField] : [];
+    const targetField = fieldList.find((field) => Number(field.id) === Number(req.body.field_id));
+    const upsertResult = await upsertSingleCustomFieldValue({
+      leadId: Number(req.body.lead_id),
+      fieldId: Number(req.body.field_id),
+      rawValue: req.body.value,
+      field: targetField,
+    });
+    if (!upsertResult.ok) {
+      res.status(400).json({ status: 'error', message: upsertResult.error });
+      return;
+    }
+    res.json(upsertResult.response);
   } catch (error) {
     console.error('Error in POST /api/custom-field-values:', error);
     const errorResponse: ApiResponse<CustomFieldValue> = {
@@ -535,14 +583,41 @@ router.put('/custom-field-values/:id', authMiddleware, validate(updateCustomFiel
       res.status(400).json({ status: 'error', message: 'Cannot move a custom field value to another lead' });
       return;
     }
-    if (req.body.field_id !== undefined) {
-      const fields = await customFieldsApi.getCustomFields(Number(access.lead.workspace_id)) as ApiResponse<CustomField[]>;
-      if (!fieldBelongsToWorkspace(fields, Number(req.body.field_id), Number(access.lead.workspace_id))) {
-        res.status(400).json({ status: 'error', message: 'Custom field does not belong to this workspace' });
+    const effectiveFieldId = Number(req.body.field_id ?? value.field_id);
+    const fields = await customFieldsApi.getCustomFields(Number(access.lead.workspace_id)) as ApiResponse<CustomField[]>;
+    if (req.body.field_id !== undefined && !fieldBelongsToWorkspace(fields, effectiveFieldId, Number(access.lead.workspace_id))) {
+      res.status(400).json({ status: 'error', message: 'Custom field does not belong to this workspace' });
+      return;
+    }
+    const fieldList: CustomField[] = Array.isArray(fields.data)
+      ? fields.data
+      : fields.data ? [fields.data as CustomField] : [];
+    const targetField = fieldList.find((field) => Number(field.id) === effectiveFieldId);
+
+    const updatePayload: Partial<CustomFieldValue> = { ...req.body };
+    if (req.body.value !== undefined && targetField) {
+      const { normalizeCustomFieldValue } = await import('../lib/customFields.js');
+      const normalized = normalizeCustomFieldValue(targetField, req.body.value);
+      if (!normalized.ok) {
+        res.status(400).json({ status: 'error', message: normalized.error });
         return;
       }
+      updatePayload.value = normalized.value;
     }
-    const response = await customFieldValuesApi.updateCustomFieldValue(Number(id), req.body) as ApiResponse<CustomFieldValue>;
+
+    const response = await customFieldValuesApi.updateCustomFieldValue(Number(id), updatePayload) as ApiResponse<CustomFieldValue>;
+    // Clean up any duplicate rows for the same (lead_id, field_id) after a successful save.
+    if (response.status === 'success') {
+      const allValuesRes = (await customFieldValuesApi.getCustomFieldValues(Number(value.lead_id))) as ApiResponse<CustomFieldValue[]>;
+      if (allValuesRes.status === 'success' && Array.isArray(allValuesRes.data)) {
+        const siblings = allValuesRes.data.filter(
+          (row) => Number(row.field_id) === effectiveFieldId && Number(row.id) !== Number(id)
+        );
+        if (siblings.length > 0) {
+          await deleteDuplicateCustomFieldRows(siblings, Number(id));
+        }
+      }
+    }
     res.json(response);
   } catch (error) {
     console.error('Error in PUT /api/custom-field-values/:id:', error);

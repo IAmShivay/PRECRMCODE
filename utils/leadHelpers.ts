@@ -1,6 +1,6 @@
 import { LeadStatus, ApiResponse, CustomField, CustomFieldExtractedValue } from '../types/index.js';
 import { leadStatusesApi } from '../services/api.js';
-import { toCamelCase } from './authHelpers.js';
+import { extractCustomFieldValuesFromPayload as extractSharedCustomFieldValues } from '../lib/customFields.js';
 
 export async function getDefaultStatusIdForWorkspace(
   workspaceId: number
@@ -62,59 +62,7 @@ export function extractCustomFieldValuesFromPayload(
   payload: Record<string, any>,
   customFields: CustomField[]
 ): CustomFieldExtractedValue[] {
-  const values: CustomFieldExtractedValue[] = [];
-
-  if (!payload || !customFields || customFields.length === 0) {
-    return values;
-  }
-
-  for (const field of customFields) {
-    let value: any = null;
-
-    const keysToTry: string[] = [
-      field.slug,
-      field.slug?.replace(/_/g, ''),
-      field.slug?.replace(/_/g, '-'),
-      field.label?.toLowerCase().replace(/\s+/g, '_'),
-      field.label?.toLowerCase().replace(/\s+/g, '-'),
-      toCamelCase(field.label),
-    ].filter(Boolean);
-
-    for (const key of keysToTry) {
-      if (Object.prototype.hasOwnProperty.call(payload, key) && payload[key] !== undefined && payload[key] !== null) {
-        value = payload[key];
-        break;
-      }
-    }
-
-    if (value !== undefined && value !== null) {
-      let convertedValue: string;
-      if (field.field_type === 'number') {
-        convertedValue = String(Number(value));
-      } else if (field.field_type === 'checkbox') {
-        convertedValue = String(
-          value === true || value === 'true' || value === 1 || value === '1' ? 1 : 0
-        );
-      } else if (field.field_type === 'multiselect' && Array.isArray(value)) {
-        convertedValue = value.join(',');
-      } else {
-        convertedValue = String(value);
-      }
-
-      // Only include non-empty values (except for checkbox which can be '0' or '1')
-      if (convertedValue !== '' || field.field_type === 'checkbox') {
-        values.push({
-          field_id: field.id,
-          field_slug: field.slug,
-          field_label: field.label,
-          field_type: field.field_type,
-          value: convertedValue,
-        });
-      }
-    }
-  }
-
-  return values;
+  return extractSharedCustomFieldValues(payload, customFields);
 }
 
 

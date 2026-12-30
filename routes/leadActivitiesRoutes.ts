@@ -5,17 +5,7 @@ import { ApiResponse, LeadActivity, CreateActivityBody, UpdateActivityBody, Auth
 import { validate, createActivitySchema, updateActivitySchema } from '../utils/validation.js';
 import { getLeadAccess, getLeadAssigneeId } from '../utils/leadAccess.js';
 import { activityDealId, canChangeActivity, isConversationActivity, visibleActivityDeals } from '../services/activityPermissions.js';
-import { isElevatedRole, type WorkspaceAccess } from '../types/permissions.js';
-import type { Lead } from '../types/index.js';
-
-function canAccessLeadActivities(workspaceAccess: WorkspaceAccess, lead: Lead): boolean {
-  if (!workspaceAccess.hasAccess) return false;
-  if (isElevatedRole(workspaceAccess.role)) return true;
-  if (workspaceAccess.permissions.deals_scope === 'all') return true;
-  const assigneeId = getLeadAssigneeId(lead);
-  if (assigneeId !== null && assigneeId !== workspaceAccess.user_id) return false;
-  return true;
-}
+import { canEditLead, canViewLead } from '../types/permissions.js';
 
 const router: Router = Router();
 
@@ -27,7 +17,7 @@ router.get('/leads/:id/activities', authMiddleware, async (req: AuthenticatedReq
       res.status(access.status === 'not_found' ? 404 : 403).json({ status: 'error', message: 'Lead not found or access denied' });
       return;
     }
-    if (!canAccessLeadActivities(access.workspaceAccess, access.lead)) {
+    if (!canViewLead(access.workspaceAccess, getLeadAssigneeId(access.lead))) {
       res.status(403).json({ status: 'error', message: 'You do not have permission to view activities for this lead' });
       return;
     }
@@ -107,7 +97,7 @@ router.post('/leads/:id/activities', authMiddleware, validate(createActivitySche
       res.status(access.status === 'not_found' ? 404 : 403).json({ status: 'error', message: 'Lead not found or access denied' });
       return;
     }
-    if (!canAccessLeadActivities(access.workspaceAccess, access.lead)) {
+    if (!canEditLead(access.workspaceAccess, getLeadAssigneeId(access.lead))) {
       res.status(403).json({ status: 'error', message: 'You do not have permission to change activities for this lead' });
       return;
     }
@@ -154,7 +144,7 @@ router.put('/lead-activities/:activityId', authMiddleware, validate(updateActivi
       return;
     }
     const access = await getLeadAccess(Number(req.user?.id), Number(activity.lead_id));
-    if (access.status !== 'ok' || Number(access.lead.workspace_id) !== Number(activity.workspace_id) || !canAccessLeadActivities(access.workspaceAccess, access.lead)) {
+    if (access.status !== 'ok' || Number(access.lead.workspace_id) !== Number(activity.workspace_id) || !canEditLead(access.workspaceAccess, getLeadAssigneeId(access.lead))) {
       res.status(403).json({ status: 'error', message: 'Access denied' });
       return;
     }
@@ -180,7 +170,7 @@ router.delete('/lead-activities/:activityId', authMiddleware, async (req: Authen
       return;
     }
     const access = await getLeadAccess(Number(req.user?.id), Number(activity.lead_id));
-    if (access.status !== 'ok' || Number(access.lead.workspace_id) !== Number(activity.workspace_id) || !canAccessLeadActivities(access.workspaceAccess, access.lead)) {
+    if (access.status !== 'ok' || Number(access.lead.workspace_id) !== Number(activity.workspace_id) || !canEditLead(access.workspaceAccess, getLeadAssigneeId(access.lead))) {
       res.status(403).json({ status: 'error', message: 'Access denied' });
       return;
     }

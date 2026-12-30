@@ -49,7 +49,8 @@
     "services/**/*.ts",
     "services/**/*.js",
     "components/types.ts",
-    "lib/validation.ts"
+    "lib/validation.ts",
+    "lib/customFields.ts"
   ],
   "exclude": [
     "node_modules",

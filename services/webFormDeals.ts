@@ -14,7 +14,7 @@ import type { ApiResponse, DealFieldValues } from '../types/index.js';
 import type { DealCustomField } from '../types/dealFields.js';
 import type { WebFormDealMapping, WebFormDealOutcome } from '../types/webFormDeals.js';
 import { webhookLogsApi } from './api.js';
-import { createDealRecord } from './deals.js';
+import { createDealRecord, DealValidationError } from './deals.js';
 import { getDealStageConfigurationForPipeline, loadWorkspaceDealLogs } from './dealStages.js';
 import { dealFieldErrors } from '../lib/dealFields.js';
 import { formatMySqlDateTimeUtc } from '../lib/validation.js';
@@ -369,7 +369,7 @@ export async function ensureDealForLead(params: EnsureWebFormDealParams): Promis
 
   const pipelineSlug = String(mapping.pipeline_slug || DEFAULT_PIPELINE_SLUG).trim() || DEFAULT_PIPELINE_SLUG;
   const logs = await loadWorkspaceDealLogs(workspaceId);
-  const { stages, fields } = await getDealStageConfigurationForPipeline(workspaceId, pipelineSlug, logs);
+  const { stages, fields, required_documents: requiredDocuments } = await getDealStageConfigurationForPipeline(workspaceId, pipelineSlug, logs);
   const requestedStage = String(mapping.stage || '').trim();
   const stage = stages.some((item) => item.slug === requestedStage) ? requestedStage : stages[0]?.slug;
   if (!stage) return { status: 'skipped', reason: 'No deal stages are configured for this workspace' };
@@ -396,34 +396,35 @@ export async function ensureDealForLead(params: EnsureWebFormDealParams): Promis
   );
   if (errors.length) return { status: 'skipped', reason: errors.join('. ') };
 
-  const result = await createDealRecord({
-    workspaceId,
-    name: draft.name,
-    value: draft.value,
-    contact: draft.contact,
-    ownerId: mapping.owner_user_id ?? null,
-    stage,
-    pipelineSlug,
-    expectedCloseDate: draft.expected_close_date ?? null,
-    priority: draft.priority ?? null,
-    leadId: params.lead.id,
-    customFields: draft.custom_fields,
-    eventId,
-    stages,
-    skipReadBack: true,
-    activityUserId: mapping.owner_user_id ?? null,
-    activityTitle: 'Deal created from website form',
-  }).catch((error: unknown) => {
+  try {
+    const result = await createDealRecord({
+      workspaceId,
+      name: draft.name,
+      value: draft.value,
+      contact: draft.contact,
+      ownerId: mapping.owner_user_id ?? null,
+      stage,
+      pipelineSlug,
+      expectedCloseDate: draft.expected_close_date ?? null,
+      priority: draft.priority ?? null,
+      leadId: params.lead.id,
+      customFields: draft.custom_fields,
+      eventId,
+      stages,
+      requiredDocuments,
+      skipReadBack: true,
+      activityUserId: mapping.owner_user_id ?? null,
+      activityTitle: 'Deal created from website form',
+    });
+    return { status: 'created', dealId: result.id };
+  } catch (error: unknown) {
+    if (error instanceof DealValidationError) {
+      return { status: 'skipped', reason: error.message, statusCode: error.statusCode };
+    }
     const message = error instanceof Error ? error.message : 'Failed to create deal';
     console.error('[WebFormDeals] Failed to create the deal:', message);
-    return null;
-  });
-
-  if (!result) {
     return { status: 'skipped', reason: 'Failed to create the deal' };
   }
-
-  return { status: 'created', dealId: result.id };
 }
 
 export async function logWebFormDealOutcome(params: {

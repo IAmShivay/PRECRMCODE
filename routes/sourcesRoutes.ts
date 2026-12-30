@@ -11,6 +11,7 @@ import { listWorkspacePipelines } from '../services/deals.js';
 import { validDealAssignee } from '../services/workspacePermissions.js';
 import { validate, webFormDealMappingSchema } from '../utils/validation.js';
 import { DEFAULT_PIPELINE_SLUG } from '../types/constants.js';
+import { isNcbWriteSuccess } from '../utils/ncbResponse.js';
 
 // Legacy types for backward compatibility in sources routes
 interface LegacySourceCreateData {
@@ -426,7 +427,7 @@ router.put('/:workspaceId/:sourceId', authMiddleware, workspaceAuthMiddleware, a
       status: 'source_registry',
     }) as ApiDataResponse<any>;
 
-    if (updateResponse.status !== 'success') {
+    if (!isNcbWriteSuccess(updateResponse, 'update')) {
       res.status(500).json({
         status: 'error',
         message: 'Failed to update source registry'

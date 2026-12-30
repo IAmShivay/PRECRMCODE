@@ -34,7 +34,8 @@ let failPermissionWrite = false;
 let sent = 0;
 let providerCalls = 0;
 let activities: any[];
-const lead = { id: 70, workspace_id: 7, name: 'Demo Customer', email: 'customer@example.test', phone: '+15550100000', status: 'New', created_at: '2026-01-01' };
+const lead = { id: 70, workspace_id: 7, user_id: 2, name: 'Demo Customer', email: 'customer@example.test', phone: '+15550100000', status: 'New', created_at: '2026-01-01' };
+const unassignedLead = { id: 71, workspace_id: 7, user_id: null, name: 'Unassigned Customer', email: 'unassigned@example.test', phone: '+15550100001', status: 'New', created_at: '2026-01-01' };
 function reset() {
   members = [
     { id: 11, workspace_id: 7, user_id: 1, role: 'admin' },
@@ -80,8 +81,8 @@ api.workspaceMembersApi.getWorkspaceMemberById = async (id) => ok(members.find((
 api.workspaceMembersApi.updateWorkspaceMember = async (id, body: any) => { members = members.map((member) => member.id === id ? { ...member, ...body } : member); return ok(null); };
 api.workspaceMembersApi.deleteWorkspaceMember = async (id) => { members = members.filter((member) => member.id !== id); return ok(null); };
 api.usersApi.getUserById = async (id) => ok(users.find((user) => user.id === id));
-api.leadsApi.getLeadById = async (id) => ok(id === 70 ? lead : undefined);
-api.leadsApi.getLeads = async () => ok([lead]);
+api.leadsApi.getLeadById = async (id) => ok(id === 70 ? lead : id === 71 ? unassignedLead : undefined);
+api.leadsApi.getLeads = async () => ok([lead, unassignedLead]);
 api.leadActivitiesApi.getActivities = async () => ok(activities.map((item) => ({ ...item })));
 api.leadActivitiesApi.getActivityById = async (id) => ok(activities.find((item) => item.id === id));
 api.leadActivitiesApi.createActivity = async (body: any) => { activities.push({ ...body, id: nextId++ }); return ok(body); };
@@ -163,6 +164,7 @@ try {
   assert.deepEqual(customers.data[0].orders.map((order: any) => order.deal_id), [1], 'Customer history cannot reveal another member’s deals');
   const visibleActivities = await call('GET', '/leads/70/activities', 2);
   assert.deepEqual(visibleActivities.data.map((activity: any) => activity.id), [1, 3, 4]);
+  assert.equal((await call('GET', '/leads/71/activities', 2)).code, 403, 'Assigned-only members cannot read activities on unassigned leads');
   const activityBody = { lead_id: 70, workspace_id: 7, user_id: 2, type: 'email', title: 'Message', description: 'Hello' };
   assert.equal((await call('POST', '/leads/70/activities', 2, activityBody)).code, 403);
   assert.equal((await call('PUT', '/lead-activities/3', 2, { description: 'Overwrite' })).code, 403);
@@ -176,7 +178,8 @@ try {
   assert.equal((await call('POST', '/whatsapp/7/leads/70/send-no-answer', 2)).code, 403);
   assert.equal(providerCalls, beforeProvider); assert.equal(sent, 0);
   assert.equal((await grant(12, 'view', 'reply')).code, 200);
-  assert.equal((await call('POST', '/leads/70/activities', 2, { ...activityBody, type: 'note' })).code, 200, 'Ordinary internal notes still work');
+  assert.equal((await call('POST', '/leads/70/activities', 2, { ...activityBody, type: 'note' })).code, 403, 'View-only deal permission cannot add lead activities');
+  assert.equal((await call('POST', '/leads/71/activities', 2, { ...activityBody, lead_id: 71, type: 'note' })).code, 403, 'Assigned-only members cannot add activities to unassigned leads');
   assert.equal((await call('POST', '/instagram/7/conversations/conv-1/messages', 2, { text: 'Mock reply' })).code, 200);
   assert.equal(sent, 1, 'Allowed replies reach only the fake provider');
   assert.equal((await call('PUT', '/deals/1', 2, { stage: 'proposal' })).code, 403, 'Reply access does not grant deal editing');
@@ -190,7 +193,8 @@ try {
   assert.equal((await call('GET', '/deals?workspace_id=7', 2)).data.length, 0);
   assert.equal((await call('GET', '/instagram/7/conversations', 2)).code, 403);
   assert.equal((await call('GET', '/whatsapp/7/messages', 2)).code, 403);
-  assert.equal((await call('GET', '/leads/70/activities', 2)).data.length, 2);
+  assert.equal((await call('GET', '/leads/70/activities', 2)).code, 403);
+  assert.equal((await call('GET', '/leads/71/activities', 2)).code, 403);
   assert.equal((await call('GET', '/customers?workspace_id=7', 2)).data.length, 0);
   missingPermissionData = true;
   assert.equal((await call('GET', '/workspaces/7/permissions', 2)).code, 503, 'Missing database results cannot fall back to wider default permissions');

@@ -462,6 +462,7 @@ export interface AuthResponse {
   data: {
     user: User;
     token: string;
+    accepted_terms_persisted?: boolean;
   };
   error?: string;
 }

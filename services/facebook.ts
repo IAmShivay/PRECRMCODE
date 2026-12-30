@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { emitAutomationEvent } from './automations/engine.js';
 import { getJwtSecret } from '../utils/authHelpers.js';
-import { customFieldValuesApi, customFieldsApi, leadsApi, webhookLogsApi } from './api.js';
+import { customFieldsApi, leadsApi, webhookLogsApi } from './api.js';
 import {
   enqueueLeadAutoReplyEmailJob,
   sendLeadNotificationForNewLead,
@@ -9,6 +9,8 @@ import {
 import { enqueueWhatsAppMessage } from './whatsapp.js';
 import { ApiResponse, WebhookLog } from '../types/index.js';
 import { getDefaultStatusIdForWorkspace } from '../utils/leadHelpers.js';
+import { upsertCustomFieldValuesForLead } from '../utils/customFieldValueStore.js';
+import { isNcbWriteSuccess } from '../utils/ncbResponse.js';
 import { verifyEmail as verifyEmailAPI, isEmailValid } from './emailVerifier.js';
 import { formatMySqlDateTimeUtc, validatePhone } from '../lib/validation.js';
 import { deleteIntegrationRecords, parseIntegrationPayload, readIntegrationRecords, writeIntegrationRecord } from './metaIntegrationStore.js';
@@ -2154,11 +2156,7 @@ export async function createLeadFromFacebookData(
       leadResponse = await leadsApi.createLead(fallbackLeadData);
     }
 
-    const isClearlySuccess =
-      leadResponse.status === 'success' ||
-      (leadResponse.status === 'failed' &&
-        (leadResponse.message === 'Record created successfully' ||
-          leadResponse.error === 'Record created successfully'));
+    const isClearlySuccess = isNcbWriteSuccess(leadResponse, 'create');
 
     if (isClearlySuccess) {
       let leadId: number | null = null;
@@ -2211,6 +2209,7 @@ export async function createLeadFromFacebookData(
           ? customFields.data
           : [customFields.data];
 
+        const mappedValues = [];
         for (const customMapping of mappingConfig.customFields || []) {
           const value = getCustomMappingValue(normalizedPayload, customMapping);
           const targetFieldId = Number(customMapping.customFieldId);
@@ -2218,23 +2217,28 @@ export async function createLeadFromFacebookData(
           if (value && Number.isFinite(targetFieldId) && targetFieldId > 0) {
             const field = customFieldList.find((f) => Number(f.id) === targetFieldId);
             if (field) {
-              try {
-                await customFieldValuesApi.createCustomFieldValue({
-                  lead_id: leadId,
-                  field_id: targetFieldId,
-                  value: String(value),
-                });
-              } catch (customFieldError) {
-                console.error('[Facebook Sync] Failed to save custom field value', {
-                  workspaceId,
-                  leadgenId,
-                  leadId,
-                  facebookField: customMapping.facebookField,
-                  customFieldId: targetFieldId,
-                  error: (customFieldError as Error).message || customFieldError,
-                });
-              }
+              mappedValues.push({
+                field_id: targetFieldId,
+                value: String(value),
+                field_type: field.field_type,
+                options: field.options,
+              });
             }
+          }
+        }
+
+        if (mappedValues.length > 0) {
+          const { errors } = await upsertCustomFieldValuesForLead({
+            leadId,
+            extractedValues: mappedValues,
+          });
+          if (errors.length > 0) {
+            console.error('[Facebook Sync] Failed to save some custom field values', {
+              workspaceId,
+              leadgenId,
+              leadId,
+              errors,
+            });
           }
         }
       }

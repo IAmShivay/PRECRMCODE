@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { dealsApi, dealPipelinesApi, leadActivitiesApi, webhookLogsApi, workspacesApi } from './api.js';
-import { parseDealDocuments } from './documents.js';
+import { parseDealDocuments, normalizeDocumentKind } from './documents.js';
 import {
   DEAL_PRIORITIES,
   DEAL_PIPELINE_STATUS,
@@ -13,7 +13,19 @@ import type { ApiResponse, Deal, DealFieldValues, DealStageConfig, Workspace } f
 import { formatWorkspaceCurrency } from '../utils/currency.js';
 import { formatMySqlDateTimeUtc } from '../lib/validation.js';
 import { emitAutomationEvent } from './automations/engine.js';
-import { deletePipelineStageConfiguration, isWonStage } from './dealStages.js';
+import { deletePipelineStageConfiguration, getDealStageConfigurationForPipeline, isWonStage } from './dealStages.js';
+
+export class DealValidationError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+
+  constructor(message: string, statusCode: number = 422, code: string = 'DEAL_VALIDATION_ERROR') {
+    super(message);
+    this.name = 'DealValidationError';
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
 
 const PRIORITY_SLUGS = new Set<string>(DEAL_PRIORITIES);
 
@@ -179,6 +191,7 @@ export interface CreateDealRecordInput {
   customFields?: DealFieldValues;
   eventId?: string | null;
   stages?: DealStageConfig[];
+  requiredDocuments?: string[];
   skipReadBack?: boolean;
   activityUserId?: number | null;
   activityTitle?: string | null;
@@ -207,15 +220,34 @@ export async function createDealRecord(input: CreateDealRecordInput): Promise<Cr
 
   const pipelineSlug = String(input.pipelineSlug || DEFAULT_PIPELINE_SLUG).trim() || DEFAULT_PIPELINE_SLUG;
   const stage = String(input.stage || DEFAULT_DEAL_STAGE_SLUG).trim() || DEFAULT_DEAL_STAGE_SLUG;
+
+  let stages = input.stages;
+  let requiredDocuments = input.requiredDocuments;
+  if (stages === undefined || requiredDocuments === undefined) {
+    const config = await getDealStageConfigurationForPipeline(workspaceId, pipelineSlug);
+    if (stages === undefined) stages = config.stages;
+    if (requiredDocuments === undefined) requiredDocuments = config.required_documents;
+  }
+
+  const targetStageConfig = Array.isArray(stages)
+    ? stages.find((item) => item.slug === stage)
+    : undefined;
+  const requiredKinds = (requiredDocuments || []).map(normalizeDocumentKind).filter(Boolean);
+  if (targetStageConfig?.counts_as_conversion && requiredKinds.length > 0) {
+    throw new DealValidationError(
+      `Required documents missing for this stage: ${requiredKinds.join(', ')}`,
+      422,
+      'REQUIRED_DOCUMENTS_MISSING'
+    );
+  }
+
   const customFields: DealFieldValues = input.customFields || {};
   const priorityRaw = String(input.priority || '').trim().toLowerCase();
   const priority = PRIORITY_SLUGS.has(priorityRaw) ? priorityRaw : undefined;
   const expectedCloseDate = input.expectedCloseDate ? String(input.expectedCloseDate).trim() || undefined : undefined;
   const leadId = Number(input.leadId) > 0 ? Number(input.leadId) : 0;
   const ownerId = input.ownerId === undefined || input.ownerId === null ? null : Number(input.ownerId);
-  const countsAsConversion = Array.isArray(input.stages)
-    ? input.stages.some((item) => item.slug === stage && item.counts_as_conversion)
-    : false;
+  const countsAsConversion = Boolean(targetStageConfig?.counts_as_conversion);
   const tags = Array.isArray(input.tags)
     ? [...new Set(input.tags.map((tag) => String(tag || '').trim()).filter(Boolean))]
     : [];
@@ -237,7 +269,7 @@ export async function createDealRecord(input: CreateDealRecordInput): Promise<Cr
     tags,
     created_at: now,
     updated_at: now,
-    won_at: isWonStage(input.stages, stage) ? now : undefined,
+    won_at: isWonStage(stages, stage) ? now : undefined,
     converted_at: countsAsConversion ? now : undefined,
   };
 

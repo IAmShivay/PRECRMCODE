@@ -6,7 +6,6 @@ import {
   leadActivitiesApi,
   usersApi,
   customFieldsApi,
-  customFieldValuesApi,
   notificationsApi,
 } from '../services/api.js';
 import { authMiddleware } from '../middleware/auth.js';
@@ -15,6 +14,8 @@ import { canViewLead, canEditLead, isElevatedRole } from '../types/permissions.j
 import type { WorkspaceAccess } from '../types/permissions.js';
 import { validDealAssignee } from '../services/workspacePermissions.js';
 import { getDefaultStatusIdForWorkspace, extractCustomFieldValuesFromPayload } from '../utils/leadHelpers.js';
+import { upsertCustomFieldValuesForLead } from '../utils/customFieldValueStore.js';
+import { isNcbWriteSuccess } from '../utils/ncbResponse.js';
 import { generateEventId } from '../utils/authHelpers.js';
 import { SourceRegistry } from '../services/sourceRegistry.js';
 import { verifyEmail as verifyEmailAPI, isEmailValid } from '../services/emailVerifier.js';
@@ -35,7 +36,6 @@ import {
   LeadCreateData,
   LeadUpdateData,
   CustomField,
-  CustomFieldValue,
   LeadStatus,
   AuthenticatedRequest,
   LeadsQuery,
@@ -357,59 +357,6 @@ async function resolveStatusIdForImportRow(options: {
   const lowered = statusRaw.toLowerCase();
   const matched = statuses.find((s) => s.slug?.toLowerCase() === lowered || s.name?.toLowerCase() === lowered);
   return matched?.id ?? defaultStatusId;
-}
-
-async function upsertCustomFieldValuesForLead(options: {
-  leadId: number;
-  extractedValues: { field_id: number; value: string }[];
-}): Promise<{ saved: number; errors: string[] }> {
-  const { leadId, extractedValues } = options;
-  if (extractedValues.length === 0) return { saved: 0, errors: [] };
-
-  const errors: string[] = [];
-  let saved = 0;
-
-  let existingByFieldId = new Map<number, CustomFieldValue[]>();
-  try {
-    const existingResponse = await customFieldValuesApi.getCustomFieldValues(leadId) as ApiResponse<CustomFieldValue[]>;
-    if (existingResponse.status === 'success' && Array.isArray(existingResponse.data)) {
-      for (const v of existingResponse.data) {
-        const fid = Number(v.field_id);
-        const list = existingByFieldId.get(fid) || [];
-        list.push(v);
-        existingByFieldId.set(fid, list);
-      }
-    }
-  } catch (error) {
-    errors.push((error as Error).message || 'Failed to load existing custom field values');
-  }
-
-  for (const field of extractedValues) {
-    try {
-      const existingRows = existingByFieldId.get(field.field_id) || [];
-      const primary = existingRows[0];
-      if (primary?.id) {
-        await customFieldValuesApi.updateCustomFieldValue(primary.id, { value: field.value });
-        // Collapse legacy duplicate rows for the same field_id into one canonical row
-        for (const extra of existingRows.slice(1)) {
-          if (extra?.id) {
-            await customFieldValuesApi.deleteCustomFieldValue(extra.id).catch(() => {});
-          }
-        }
-      } else {
-        await customFieldValuesApi.createCustomFieldValue({
-          lead_id: leadId,
-          field_id: field.field_id,
-          value: field.value,
-        });
-      }
-      saved++;
-    } catch (error) {
-      errors.push((error as Error).message || `Failed to save custom field ${field.field_id}`);
-    }
-  }
-
-  return { saved, errors };
 }
 
 router.get('/', authMiddleware, async (req: AuthenticatedRequest<{}, LeadsQuery>, res: Response<ApiResponse<Lead[]>>): Promise<void> => {
@@ -894,7 +841,7 @@ router.post('/bulk-import', authMiddleware, validate(bulkImportSchema), async (r
             };
 
             const updateResponse = await leadsApi.updateLead(existing.id, updatePayload) as ApiResponse<Lead>;
-            if (updateResponse.status !== 'success') {
+            if (!isNcbWriteSuccess(updateResponse, 'update')) {
               throw new Error(updateResponse.message || updateResponse.error || 'Failed to update lead');
             }
 
@@ -905,10 +852,7 @@ router.post('/bulk-import', authMiddleware, validate(bulkImportSchema), async (r
 
         if (!leadId) {
           const leadResponse = await leadsApi.createLead(leadPayloadBase) as ApiResponse<Lead>;
-          const isClearlySuccess: boolean =
-            leadResponse.status === 'success' ||
-            (leadResponse.status === 'failed' &&
-              (leadResponse.message === 'Record created successfully' || leadResponse.error === 'Record created successfully'));
+          const isClearlySuccess: boolean = isNcbWriteSuccess(leadResponse, 'create');
 
           if (!isClearlySuccess) {
             throw new Error(leadResponse.message || leadResponse.error || 'Failed to create lead');
@@ -1167,11 +1111,7 @@ router.post('/', authMiddleware, validate(createLeadSchema), async (req: Authent
 
     const leadResponse = await leadsApi.createLead(leadData) as ApiResponse<Lead>;
 
-    const isClearlySuccess: boolean =
-      leadResponse.status === 'success' ||
-      (leadResponse.status === 'failed' &&
-        (leadResponse.message === 'Record created successfully' ||
-          leadResponse.error === 'Record created successfully'));
+    const isClearlySuccess: boolean = isNcbWriteSuccess(leadResponse, 'create');
 
     if (!isClearlySuccess) {
       throw new Error(leadResponse.message || leadResponse.error || 'Failed to create lead');
@@ -1221,30 +1161,17 @@ router.post('/', authMiddleware, validate(createLeadSchema), async (req: Authent
     }
 
     if (extraFields.length > 0) {
-      for (const field of extraFields) {
-        try {
-          // Only save non-empty values (except for checkbox which can be '0')
-          if (field.value !== undefined && field.value !== null && (field.value !== '' || field.field_type === 'checkbox')) {
-            await customFieldValuesApi.createCustomFieldValue({
-              lead_id: leadId,
-              field_id: field.field_id,
-              value: field.value,
-            });
-            customFieldsSaved++;
-            if (process.env.NODE_ENV !== 'production') {
-              console.log(`[Leads Route] Saved custom field value for field "${field.field_label}" (${field.field_id}): "${field.value}"`);
-            }
-          } else {
-            if (process.env.NODE_ENV !== 'production') {
-              console.log(`[Leads Route] Skipping empty custom field value for field "${field.field_label}" (${field.field_id})`);
-            }
-          }
-        } catch (error) {
-          console.error(
-            `Failed to save custom field value for field "${field.field_label}" on /api/leads:`,
-            (error as Error).message || error
-          );
-        }
+      const { saved, errors } = await upsertCustomFieldValuesForLead({
+        leadId,
+        extractedValues: extraFields.map((f) => ({
+          field_id: f.field_id,
+          value: f.value,
+          field_type: f.field_type,
+        })),
+      });
+      customFieldsSaved = saved;
+      if (errors.length > 0) {
+        console.error(`Failed to save some custom field values on /api/leads:`, errors);
       }
     } else {
       if (process.env.NODE_ENV !== 'production') {
@@ -1595,12 +1522,12 @@ router.put('/:id', authMiddleware, validate(updateLeadSchema), async (req: Authe
       }
 
       response = await leadsApi.updateLead(Number(id), sanitizedUpdateData) as ApiResponse<Lead>;
-      if (response.status !== 'success' && assignmentUpdateRequested && 'user_id' in sanitizedUpdateData) {
+      if (!isNcbWriteSuccess(response, 'update') && assignmentUpdateRequested && 'user_id' in sanitizedUpdateData) {
         const { user_id: _removed, ...retryPayload } = sanitizedUpdateData;
         assignmentPersisted = false;
         response = await leadsApi.updateLead(Number(id), retryPayload) as ApiResponse<Lead>;
       }
-      if (response.status !== 'success') {
+      if (!isNcbWriteSuccess(response, 'update')) {
         const errorResponse: ApiResponse<Lead> = {
           status: 'error',
           message: response.message || 'Failed to update lead in NoCodeBackend',
@@ -1801,7 +1728,11 @@ router.put('/:id', authMiddleware, validate(updateLeadSchema), async (req: Authe
         if (process.env.NODE_ENV !== 'production') {
           console.log(`[Leads Route] PUT /api/leads/:id - Extracted ${extractedCustomFields.length} custom field values:`, extractedCustomFields.map(f => ({ field_id: f.field_id, field_label: f.field_label, value: f.value })));
         }
-        const extractedValuesMinimal = extractedCustomFields.map((f) => ({ field_id: f.field_id, value: f.value }));
+        const extractedValuesMinimal = extractedCustomFields.map((f) => ({
+          field_id: f.field_id,
+          value: f.value,
+          field_type: f.field_type,
+        }));
         const { saved, errors } = await upsertCustomFieldValuesForLead({
           leadId: Number(id),
           extractedValues: extractedValuesMinimal,
@@ -1872,7 +1803,7 @@ router.delete('/:id', authMiddleware, async (req: AuthenticatedRequest<{ id: str
     
     const response = await leadsApi.updateLead(Number(id), updatePayload) as ApiResponse<any>;
     
-    if (response.status === 'success') {
+    if (isNcbWriteSuccess(response, 'update')) {
       invalidateLeadCountCache(workspaceId);
       res.json({
         status: 'success',

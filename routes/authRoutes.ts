@@ -304,6 +304,30 @@ export const login = async (req: Request<{}, {}, LoginBody>, res: Response<AuthR
   }
 };
 
+function isAcceptedTermsSchemaError(value: unknown): boolean {
+  if (!value) return false;
+  const parts: string[] = [];
+  if (typeof value === 'string') {
+    parts.push(value);
+  } else if (typeof value === 'object') {
+    const obj = value as Record<string, any>;
+    for (const candidate of [
+      obj.message,
+      obj.error,
+      obj.data?.message,
+      obj.data?.error,
+    ]) {
+      if (typeof candidate === 'string') parts.push(candidate);
+    }
+  }
+  const combined = parts.join(' ').toLowerCase();
+  return (
+    combined.includes('accepted_terms') ||
+    combined.includes('unknown column') ||
+    combined.includes('no such column')
+  );
+}
+
 export const signup = async (req: Request<{}, {}, SignupBody>, res: Response<AuthResponse | AuthErrorResponse>): Promise<void> => {
   try {
     const { name, email, password, accepted_terms, accepted_terms_at } = req.body || {};
@@ -335,28 +359,51 @@ export const signup = async (req: Request<{}, {}, SignupBody>, res: Response<Aut
     const normalizedAcceptedTerms = Number(accepted_terms ? 1 : 0);
     const normalizedAcceptedTermsAt = accepted_terms_at ? toMySqlDatetime(String(accepted_terms_at)) : createdAt;
 
-    let createResponse = await usersApi.createUser({
-      name,
-      email: normalizedEmail,
-      password: hashedPassword,
-      created_at: createdAt,
-      accepted_terms: normalizedAcceptedTerms,
-      accepted_terms_at: normalizedAcceptedTermsAt,
-    });
+    let acceptedTermsPersisted = true;
+    let createResponse: ApiResponse<User>;
 
-    // Fallback if upstream schema does not yet expose accepted_terms columns.
-    const createMsg = String((createResponse as any)?.message || (createResponse as any)?.error || '').toLowerCase();
-    if (
-      createResponse.status !== 'success' &&
-      (createMsg.includes('accepted_terms') || createMsg.includes('unknown column'))
-    ) {
+    const retryWithoutAcceptedTerms = async (): Promise<ApiResponse<User>> => {
+      acceptedTermsPersisted = false;
       console.warn('[Auth] Retrying user creation without accepted_terms columns due to schema mismatch');
-      createResponse = await usersApi.createUser({
+      return (await usersApi.createUser({
         name,
         email: normalizedEmail,
         password: hashedPassword,
         created_at: createdAt,
-      });
+      })) as ApiResponse<User>;
+    };
+
+    try {
+      createResponse = (await usersApi.createUser({
+        name,
+        email: normalizedEmail,
+        password: hashedPassword,
+        created_at: createdAt,
+        accepted_terms: normalizedAcceptedTerms,
+        accepted_terms_at: normalizedAcceptedTermsAt,
+      })) as ApiResponse<User>;
+    } catch (createError: any) {
+      if (isAcceptedTermsSchemaError(createError)) {
+        createResponse = await retryWithoutAcceptedTerms();
+      } else if (createError?.status === 409) {
+        res.status(409).json({
+          success: false,
+          status: 'error',
+          error: 'An account with this email already exists',
+        });
+        return;
+      } else {
+        throw createError;
+      }
+    }
+
+    // Fallback if upstream returns a 2xx non-success body for missing accepted_terms columns.
+    if (
+      acceptedTermsPersisted &&
+      createResponse.status !== 'success' &&
+      isAcceptedTermsSchemaError(createResponse)
+    ) {
+      createResponse = await retryWithoutAcceptedTerms();
     }
 
     const createdUserId = (createResponse as any)?.id ?? (createResponse as any)?.data?.id;
@@ -379,8 +426,12 @@ export const signup = async (req: Request<{}, {}, SignupBody>, res: Response<Aut
       name,
       email: normalizedEmail,
       created_at: createdAt,
-      accepted_terms: normalizedAcceptedTerms,
-      accepted_terms_at: normalizedAcceptedTermsAt,
+      ...(acceptedTermsPersisted
+        ? {
+            accepted_terms: normalizedAcceptedTerms,
+            accepted_terms_at: normalizedAcceptedTermsAt,
+          }
+        : {}),
     };
 
     const token: string = generateToken(userForToken);
@@ -391,6 +442,7 @@ export const signup = async (req: Request<{}, {}, SignupBody>, res: Response<Aut
       data: {
         user,
         token,
+        accepted_terms_persisted: acceptedTermsPersisted,
       },
     });
   } catch (error) {
